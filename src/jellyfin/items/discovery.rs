@@ -300,25 +300,47 @@ async fn next_up_inner(
         return next_up_for_series(db, user_id, series_id).await;
     }
 
-    let episode_visible = item_queries::visible_media_item_sql("media_items");
-    let candidate_visible = item_queries::visible_media_item_sql("mi3");
+    // 使用单次扫描 + 窗口函数计算每季最小未播集号，再仅对候选行校验父级可见性与剧集已播状态，
+    // 避免逐行关联子查询导致的 O(N^2) 扫描。
     let sql = format!(
-        r#"{} WHERE media_items.item_type = 'Episode' AND media_items.is_folder = 0
-            AND {episode_visible}
-            AND COALESCE(user_data.played, 0) = 0
-            AND COALESCE(user_data.playback_position_ticks, 0) = 0
-            AND media_items.episode_number = (
-                SELECT MIN(mi3.episode_number) FROM media_items mi3
-                LEFT JOIN user_data ud3 ON ud3.item_id = mi3.id AND ud3.user_id = ?
-                WHERE mi3.parent_id = media_items.parent_id
-                    AND mi3.item_type = 'Episode' AND mi3.is_folder = 0 AND {candidate_visible}
-                    AND COALESCE(ud3.played, 0) = 0
-                    AND COALESCE(ud3.playback_position_ticks, 0) = 0
+        r#"WITH ranked AS (
+                SELECT mi.id,
+                       mi.parent_id,
+                       mi.episode_number,
+                       MIN(mi.episode_number) OVER (PARTITION BY mi.parent_id) AS min_episode_number
+                FROM media_items mi
+                LEFT JOIN user_data ud
+                    ON ud.item_id = mi.id AND ud.user_id = ?
+                WHERE mi.item_type = 'Episode'
+                  AND mi.is_folder = 0
+                  AND mi.is_public = 1
+                  AND mi.episode_number IS NOT NULL
+                  AND COALESCE(ud.played, 0) = 0
+                  AND COALESCE(ud.playback_position_ticks, 0) = 0
+            ),
+            picked AS (
+                SELECT r.id
+                FROM ranked r
+                LEFT JOIN media_items parent_item
+                    ON parent_item.id = r.parent_id
+                LEFT JOIN libraries lib_parent
+                    ON lib_parent.id = r.parent_id
+                LEFT JOIN user_data series_ud
+                    ON series_ud.user_id = ?
+                   AND series_ud.played = 1
+                   AND series_ud.item_id = COALESCE(
+                       CASE WHEN parent_item.item_type = 'Season' THEN parent_item.parent_id END,
+                       r.parent_id
+                   )
+                WHERE r.episode_number = r.min_episode_number
+                  AND (r.parent_id = '' OR lib_parent.id IS NOT NULL OR parent_item.is_public = 1)
+                  AND series_ud.item_id IS NULL
             )
+            {}
             ORDER BY media_items.modified_at DESC"#,
-        item_queries::media_item_select_sql("")
+        item_queries::media_item_select_sql("JOIN picked ON picked.id = media_items.id")
     );
-    let values = vec![user_id.into(), user_id.into()];
+    let values = vec![user_id.into(), user_id.into(), user_id.into()];
 
     let rows = db
         .query_all_raw(crate::db::helpers::pg_statement(&sql, values))

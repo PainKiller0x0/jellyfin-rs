@@ -1147,10 +1147,18 @@ pub async fn enrich_item_list(
         }
     );
 
+    // 仅在结果列表包含 Season 时计算季级总集数与已播集数，避免纯 Episode 列表（如 NextUp）执行冗余聚合。
+    let season_item_ids: Vec<String> = items
+        .iter()
+        .filter(|item| item.item_type == "Season")
+        .map(|item| item.id.clone())
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
     let mut season_episode_count_map: HashMap<String, i64> = HashMap::new();
     let mut season_played_episode_count_map: HashMap<String, i64> = HashMap::new();
-    if !parent_lookup_ids.is_empty() {
-        let placeholders = parent_lookup_ids
+    if !season_item_ids.is_empty() {
+        let placeholders = season_item_ids
             .iter()
             .map(|_| "?")
             .collect::<Vec<_>>()
@@ -1159,7 +1167,7 @@ pub async fn enrich_item_list(
         let sql = format!(
             "SELECT parent_id, COUNT(DISTINCT (COALESCE(season_number, 0), COALESCE(episode_number, 0))) AS cnt FROM media_items WHERE parent_id IN ({placeholders}) AND item_type = 'Episode' AND {visible} GROUP BY parent_id"
         );
-        let values: Vec<sea_orm::Value> = parent_lookup_ids
+        let values: Vec<sea_orm::Value> = season_item_ids
             .iter()
             .map(|id| id.as_str().into())
             .collect();
@@ -1174,7 +1182,7 @@ pub async fn enrich_item_list(
             }
         }
 
-        let placeholders = parent_lookup_ids
+        let placeholders = season_item_ids
             .iter()
             .map(|_| "?")
             .collect::<Vec<_>>()
@@ -1183,7 +1191,7 @@ pub async fn enrich_item_list(
         let sql = format!(
             "SELECT mi.parent_id, COUNT(DISTINCT (COALESCE(mi.season_number, 0), COALESCE(mi.episode_number, 0))) AS cnt FROM user_data ud JOIN media_items mi ON mi.id = ud.item_id WHERE mi.parent_id IN ({placeholders}) AND mi.item_type = 'Episode' AND {visible} AND ud.user_id = ? AND ud.played = 1 GROUP BY mi.parent_id"
         );
-        let mut values: Vec<sea_orm::Value> = parent_lookup_ids
+        let mut values: Vec<sea_orm::Value> = season_item_ids
             .iter()
             .map(|id| id.as_str().into())
             .collect();
@@ -1200,16 +1208,31 @@ pub async fn enrich_item_list(
         }
     }
 
+    // 仅在结果列表包含 Series 时计算剧集季数/总集数/已播集数。
+    let series_item_ids: Vec<String> = items
+        .iter()
+        .filter(|item| item.item_type == "Series")
+        .map(|item| item.id.clone())
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
     let mut series_season_count_map: HashMap<String, i64> = HashMap::new();
     let mut series_episode_count_map: HashMap<String, i64> = HashMap::new();
     let mut series_played_episode_count_map: HashMap<String, i64> = HashMap::new();
-    if !series_ids.is_empty() {
-        let placeholders = series_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    if !series_item_ids.is_empty() {
+        let placeholders = series_item_ids
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
         let season_visible = item_queries::visible_media_item_sql("media_items");
         let sql = format!(
             "SELECT parent_id AS series_id, COUNT(*) AS cnt FROM media_items WHERE parent_id IN ({placeholders}) AND item_type = 'Season' AND {season_visible} GROUP BY parent_id"
         );
-        let values: Vec<sea_orm::Value> = series_ids.iter().map(|id| id.as_str().into()).collect();
+        let values: Vec<sea_orm::Value> = series_item_ids
+            .iter()
+            .map(|id| id.as_str().into())
+            .collect();
         if let Ok(rows) = db
             .query_all_raw(crate::db::helpers::pg_statement(&sql, values))
             .await
@@ -1221,13 +1244,20 @@ pub async fn enrich_item_list(
             }
         }
 
-        let placeholders = series_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let placeholders = series_item_ids
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
         let episode_visible = item_queries::visible_media_item_sql("episode");
         let season_visible = item_queries::visible_media_item_sql("season");
         let sql = format!(
             "SELECT season.parent_id AS series_id, COUNT(DISTINCT (episode.parent_id, COALESCE(episode.season_number, 0), COALESCE(episode.episode_number, 0))) AS cnt FROM media_items episode JOIN media_items season ON season.id = episode.parent_id WHERE season.parent_id IN ({placeholders}) AND season.item_type = 'Season' AND episode.item_type = 'Episode' AND {episode_visible} AND {season_visible} GROUP BY season.parent_id"
         );
-        let values: Vec<sea_orm::Value> = series_ids.iter().map(|id| id.as_str().into()).collect();
+        let values: Vec<sea_orm::Value> = series_item_ids
+            .iter()
+            .map(|id| id.as_str().into())
+            .collect();
         if let Ok(rows) = db
             .query_all_raw(crate::db::helpers::pg_statement(&sql, values))
             .await
@@ -1239,14 +1269,20 @@ pub async fn enrich_item_list(
             }
         }
 
-        let placeholders = series_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let placeholders = series_item_ids
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
         let episode_visible = item_queries::visible_media_item_sql("episode");
         let season_visible = item_queries::visible_media_item_sql("season");
         let sql = format!(
             "SELECT season.parent_id AS series_id, COUNT(DISTINCT (episode.parent_id, COALESCE(episode.season_number, 0), COALESCE(episode.episode_number, 0))) AS cnt FROM user_data ud JOIN media_items episode ON episode.id = ud.item_id JOIN media_items season ON season.id = episode.parent_id WHERE season.parent_id IN ({placeholders}) AND season.item_type = 'Season' AND episode.item_type = 'Episode' AND {episode_visible} AND {season_visible} AND ud.user_id = ? AND ud.played = 1 GROUP BY season.parent_id"
         );
-        let mut values: Vec<sea_orm::Value> =
-            series_ids.iter().map(|id| id.as_str().into()).collect();
+        let mut values: Vec<sea_orm::Value> = series_item_ids
+            .iter()
+            .map(|id| id.as_str().into())
+            .collect();
         values.push(user_id.into());
         if let Ok(rows) = db
             .query_all_raw(crate::db::helpers::pg_statement(&sql, values))
@@ -1258,17 +1294,19 @@ pub async fn enrich_item_list(
                 }
             }
         }
-    }
 
-    if !series_ids.is_empty() {
-        let placeholders = series_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let placeholders = series_item_ids
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
         let episode_visible = item_queries::visible_media_item_sql("episode");
         let season_visible = item_queries::visible_media_item_sql("season");
         let sql = format!(
             "SELECT episode.parent_id AS series_id, COUNT(DISTINCT COALESCE(episode.season_number, 0)) AS season_count, COUNT(DISTINCT (COALESCE(episode.season_number, 0), COALESCE(episode.episode_number, 0))) AS episode_count, COUNT(DISTINCT (COALESCE(episode.season_number, 0), COALESCE(episode.episode_number, 0))) FILTER (WHERE COALESCE(ud.played, 0) = 1) AS played_episode_count FROM media_items episode LEFT JOIN user_data ud ON ud.item_id = episode.id AND ud.user_id = ? WHERE episode.parent_id IN ({placeholders}) AND episode.item_type = 'Episode' AND {episode_visible} AND NOT EXISTS (SELECT 1 FROM media_items season WHERE season.parent_id = episode.parent_id AND season.item_type = 'Season' AND {season_visible}) GROUP BY episode.parent_id"
         );
         let mut values: Vec<sea_orm::Value> = vec![user_id.into()];
-        values.extend(series_ids.iter().map(|id| id.as_str().into()));
+        values.extend(series_item_ids.iter().map(|id| id.as_str().into()));
         if let Ok(rows) = db
             .query_all_raw(crate::db::helpers::pg_statement(&sql, values))
             .await

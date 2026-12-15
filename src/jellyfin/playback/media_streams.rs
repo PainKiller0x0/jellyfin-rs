@@ -10,7 +10,7 @@ use serde_json::Value as JsonValue;
 
 use crate::{
     entities::{
-        libraries::Entity as Libraries,
+        libraries::{self, Entity as Libraries},
         media_items::{self, Entity as MediaItems},
         media_streams::{Entity as MediaStreams, Model as MediaStreamModel},
         user_data::{self, Entity as UserData},
@@ -66,24 +66,34 @@ fn stack_info_for_source(row: &VideoSourceRow) -> Option<(String, i64)> {
 }
 
 fn retain_primary_stack_parts(rows: &mut Vec<VideoSourceRow>) {
+    // 每行仅解析一次 stack 信息，避免在 retain 与 sort 比较器中重复解析文件名。
+    let mut annotated: Vec<(VideoSourceRow, Option<(String, i64)>)> = rows
+        .drain(..)
+        .map(|row| {
+            let info = stack_info_for_source(&row);
+            (row, info)
+        })
+        .collect();
     let mut first_parts = HashMap::<String, i64>::new();
-    for row in rows.iter() {
-        if let Some((key, part)) = stack_info_for_source(row) {
+    for (_, info) in &annotated {
+        if let Some((key, part)) = info {
             first_parts
-                .entry(key)
-                .and_modify(|first| *first = (*first).min(part))
-                .or_insert(part);
+                .entry(key.clone())
+                .and_modify(|first| *first = (*first).min(*part))
+                .or_insert(*part);
         }
     }
-    rows.retain(|row| {
-        stack_info_for_source(row).is_none_or(|(key, part)| first_parts.get(&key) == Some(&part))
+    annotated.retain(|(_, info)| {
+        info.as_ref()
+            .is_none_or(|(key, part)| first_parts.get(key) == Some(part))
     });
-    rows.sort_by(|left, right| {
-        stack_info_for_source(right)
+    annotated.sort_by(|(left, left_info), (right, right_info)| {
+        right_info
             .is_some()
-            .cmp(&stack_info_for_source(left).is_some())
+            .cmp(&left_info.is_some())
             .then_with(|| left.title.cmp(&right.title))
     });
+    rows.extend(annotated.into_iter().map(|(row, _)| row));
 }
 
 fn retain_primary_stack_parts_by_parent(rows: &mut Vec<(String, VideoSourceRow)>) {
@@ -128,6 +138,51 @@ fn sort_video_sources_by_parent_preference(rows: &mut [(String, VideoSourceRow)]
                 .then_with(|| left.path.cmp(&right.path))
         })
     });
+}
+
+async fn visible_parent_id_set(
+    db: &sea_orm::DatabaseConnection,
+    parent_ids: &HashSet<String>,
+) -> anyhow::Result<HashSet<String>> {
+    // 批量校验去重后的父级 ID 可见性（属于库或公开媒体项），替代循环内的 N+1 查询。
+    let non_empty: Vec<String> = parent_ids
+        .iter()
+        .filter(|id| !id.is_empty())
+        .cloned()
+        .collect();
+    if non_empty.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let mut visible = HashSet::new();
+    for chunk in non_empty.chunks(500) {
+        let libs = Libraries::find()
+            .filter(libraries::Column::Id.is_in(chunk.iter().cloned()))
+            .all(db)
+            .await
+            .context("failed to batch check parent library visibility")?;
+        for lib in libs {
+            visible.insert(lib.id);
+        }
+
+        let remaining: Vec<String> = chunk
+            .iter()
+            .filter(|id| !visible.contains(id.as_str()))
+            .cloned()
+            .collect();
+        if !remaining.is_empty() {
+            let parents = MediaItems::find()
+                .filter(media_items::Column::Id.is_in(remaining))
+                .filter(media_items::Column::IsPublic.ne(0))
+                .all(db)
+                .await
+                .context("failed to batch check parent item visibility")?;
+            for parent in parents {
+                visible.insert(parent.id);
+            }
+        }
+    }
+    Ok(visible)
 }
 
 async fn visible_media_item(
@@ -477,6 +532,13 @@ pub(crate) async fn batch_child_video_sources(
         return Ok(source_map);
     }
 
+    let visible_parents = if include_private {
+        HashSet::new()
+    } else {
+        let parent_set: HashSet<String> = parent_ids.iter().cloned().collect();
+        visible_parent_id_set(db, &parent_set).await?
+    };
+
     let mut source_rows: Vec<(String, VideoSourceRow)> = Vec::new();
     for chunk in parent_ids.chunks(500) {
         let rows = MediaItems::find()
@@ -488,7 +550,10 @@ pub(crate) async fn batch_child_video_sources(
             .await
             .with_context(|| "failed to batch find child video sources")?;
         for row in rows {
-            if !include_private && !visible_media_item(db, &row).await? {
+            if !include_private
+                && (row.is_public == 0
+                    || (!row.parent_id.is_empty() && !visible_parents.contains(&row.parent_id)))
+            {
                 continue;
             }
             source_rows.push((row.parent_id.clone(), VideoSourceRow::from(row)));
@@ -634,6 +699,12 @@ pub(crate) async fn batch_episode_version_sources(
         .iter()
         .map(|(parent_id, _, _)| parent_id.clone())
         .collect::<HashSet<_>>();
+    let visible_episode_parents = if include_private {
+        HashSet::new()
+    } else {
+        visible_parent_id_set(db, &parent_ids).await?
+    };
+
     let rows = MediaItems::find()
         .filter(media_items::Column::ParentId.is_in(parent_ids))
         .filter(media_items::Column::ItemType.eq("Episode"))
@@ -643,7 +714,10 @@ pub(crate) async fn batch_episode_version_sources(
 
     let mut grouped: HashMap<EpisodeVersionKey, Vec<VideoSourceRow>> = HashMap::new();
     for row in rows {
-        if !include_private && !visible_media_item(db, &row).await? {
+        if !include_private
+            && (row.is_public == 0
+                || (!row.parent_id.is_empty() && !visible_episode_parents.contains(&row.parent_id)))
+        {
             continue;
         }
         let Some(episode_number) = row.episode_number else {
@@ -668,9 +742,22 @@ pub(crate) async fn batch_episode_version_sources(
         .all(db)
         .await
         .with_context(|| "failed to batch find child episode versions")?;
+    let visible_child_parents = if include_private || child_rows.is_empty() {
+        HashSet::new()
+    } else {
+        let child_parent_ids: HashSet<String> = child_rows
+            .iter()
+            .filter(|row| row.is_public != 0)
+            .map(|row| row.parent_id.clone())
+            .collect();
+        visible_parent_id_set(db, &child_parent_ids).await?
+    };
     let mut child_grouped: HashMap<String, Vec<VideoSourceRow>> = HashMap::new();
     for row in child_rows {
-        if include_private || visible_media_item(db, &row).await? {
+        if include_private
+            || (row.is_public != 0
+                && (row.parent_id.is_empty() || visible_child_parents.contains(&row.parent_id)))
+        {
             child_grouped
                 .entry(row.parent_id.clone())
                 .or_default()

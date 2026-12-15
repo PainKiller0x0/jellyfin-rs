@@ -315,11 +315,14 @@ fn episode_parser_path(path: &Path) -> String {
 }
 
 fn parse_chinese_episode_number(value: &str) -> Option<(i64, Option<i64>)> {
-    let number = r#"(?:[0-9]{1,4}|[零〇一二两三四五六七八九十百千]+)"#;
-    let regex = Regex::new(&format!(
-        r#"第\s*(?P<number>{number})\s*(?:(?:[集话話回]\s*)?(?:到|至|[-~－—])\s*第?\s*(?P<ending>{number})\s*)?[集话話回]"#
-    ))
-    .expect("Chinese episode regex must compile");
+    static CHINESE_EPISODE_RE: OnceLock<Regex> = OnceLock::new();
+    let regex = CHINESE_EPISODE_RE.get_or_init(|| {
+        let number = r#"(?:[0-9]{1,4}|[零〇一二两三四五六七八九十百千]+)"#;
+        Regex::new(&format!(
+            r#"第\s*(?P<number>{number})\s*(?:(?:[集话話回]\s*)?(?:到|至|[-~－—])\s*第?\s*(?P<ending>{number})\s*)?[集话話回]"#
+        ))
+        .expect("Chinese episode regex must compile")
+    });
     let captures = regex.captures(value)?;
     let episode = crate::util::parse_chinese_number(captures.name("number")?.as_str())?;
     let ending = captures
@@ -338,12 +341,20 @@ fn parse_video_name(stem: &str) -> ParsedName {
         ..ParsedName::default()
     };
 
-    let stack_patterns = [
-        r#"(?i)^(?P<title>.+?)[ ._\-\[\(]+(?P<kind>cd|dvd|part|pt|disc|disk)[ ._\-]*(?P<part>[0-9]+|[a-d])[\]\)]?$"#,
-        r#"(?i)^(?P<title>.+?)[ ._\-\[\(]+(?P<part>[0-9]+)[ ._\-]*(?P<kind>of)[ ._\-]*[0-9]+[\]\)]?$"#,
-    ];
-    for pattern in stack_patterns {
-        let regex = Regex::new(pattern).expect("stack regex must compile");
+    static STACK_PATTERNS: OnceLock<[Regex; 2]> = OnceLock::new();
+    let stack_patterns = STACK_PATTERNS.get_or_init(|| {
+        [
+            Regex::new(
+                r#"(?i)^(?P<title>.+?)[ ._\-\[\(]+(?P<kind>cd|dvd|part|pt|disc|disk)[ ._\-]*(?P<part>[0-9]+|[a-d])[\]\)]?$"#,
+            )
+            .expect("stack regex must compile"),
+            Regex::new(
+                r#"(?i)^(?P<title>.+?)[ ._\-\[\(]+(?P<part>[0-9]+)[ ._\-]*(?P<kind>of)[ ._\-]*[0-9]+[\]\)]?$"#,
+            )
+            .expect("stack regex must compile"),
+        ]
+    });
+    for regex in stack_patterns {
         if let Some(captures) = regex.captures(&normalized) {
             let title = captures
                 .name("title")
@@ -598,7 +609,11 @@ fn ending_episode_capture_is_valid(path: &str, captures: &regex::Captures<'_>) -
 }
 
 fn parse_compact_episode(value: &str) -> Option<(i64, i64)> {
-    let regex = Regex::new(r#"(?i)(?:^|[^0-9])(?P<number>[0-9]{3,4})(?:[^0-9]|$)"#).ok()?;
+    static COMPACT_EPISODE_RE: OnceLock<Regex> = OnceLock::new();
+    let regex = COMPACT_EPISODE_RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:^|[^0-9])(?P<number>[0-9]{3,4})(?:[^0-9]|$)"#)
+            .expect("compact episode regex must compile")
+    });
     for captures in regex.captures_iter(value) {
         let matched = captures.name("number")?;
         let digits = matched.as_str();
@@ -686,115 +701,137 @@ fn parse_extended_video_types(stem: &str) -> Vec<String> {
     values
 }
 
+struct CleanTitleRegexes {
+    provider_tag: Regex,
+    year_tag: Regex,
+    noise_tokens: Vec<Regex>,
+    audio_channel: Regex,
+    dimension: Regex,
+    space: Regex,
+}
+
+fn clean_title_regexes() -> &'static CleanTitleRegexes {
+    // 预编译标题清洗所需的全部正则，避免在列表富化与媒体扫描热路径中重复编译。
+    static REGEXES: OnceLock<CleanTitleRegexes> = OnceLock::new();
+    REGEXES.get_or_init(|| {
+        let noise_tokens = [
+            "2160p",
+            "4k",
+            "1080p",
+            "720p",
+            "480p",
+            "hdr10+",
+            "hdr10",
+            "hdr",
+            "dovi",
+            "x264",
+            "x265",
+            "h264",
+            "h265",
+            "h 264",
+            "h 265",
+            "hevc",
+            "avc",
+            "aac",
+            "dts",
+            "dts hd",
+            "dts hd ma",
+            "ac3",
+            "eac3",
+            "ddp",
+            "ddp5.1",
+            "ddp7.1",
+            "ddp2.0",
+            "truehd",
+            "truehd5.1",
+            "truehd7.1",
+            "truehd2.0",
+            "atmos",
+            "flac",
+            "mp3",
+            "pcm",
+            "bluray",
+            "blu ray",
+            "dvd",
+            "hddvd",
+            "bdrip",
+            "web dl",
+            "web-dl",
+            "webrip",
+            "hdtv",
+            "remux",
+            "3d",
+            "fsbs",
+            "hsbs",
+            "sbs",
+            "ftab",
+            "htab",
+            "tab",
+            "sbs3d",
+            "mvc",
+            "amzn",
+            "nf",
+            "hulu",
+            "hiveweb",
+            "pure@hiveweb",
+            "ctrlhd",
+            "mteam",
+            "hq",
+            "edr",
+            "telesync",
+            "10bit",
+            "8bit",
+            "proper",
+            "repack",
+            "extended",
+            "director s cut",
+            "directors cut",
+            "multi",
+            "subs",
+        ]
+        .into_iter()
+        .map(|token| {
+            Regex::new(&format!(
+                r#"(?i)(^|[ ._\-\[\(\{{]){}($|[ ._\-\]\)\}}])"#,
+                regex::escape(token)
+            ))
+            .expect("clean regex must compile")
+        })
+        .collect();
+
+        CleanTitleRegexes {
+            provider_tag: Regex::new(
+                r#"(?i)[\{\[\(]\s*(?:tmdb(?:id)?|douban(?:id)?|imdb(?:id)?|tvdb(?:id)?|tvmaze(?:id)?|tvrage(?:id)?|anidb(?:id)?|anilist(?:id)?|anisearch(?:id)?)\s*[-=]\s*[^\}\]\)]+[\}\]\)]"#,
+            )
+            .expect("provider tag regex must compile"),
+            year_tag: Regex::new(r#"[\{\[\(]\s*((?:18|19|20)[0-9]{2}|2100)\s*[\}\]\)]"#)
+                .expect("year tag regex must compile"),
+            noise_tokens,
+            audio_channel: Regex::new(
+                r#"(?i)(^|[ ._\-\[\(\{])(?:[257](?:[ .]1|[ .]0)|10\s*bit|8\s*bit)($|[ ._\-\]\)\}])"#,
+            )
+            .expect("audio channel regex must compile"),
+            dimension: Regex::new(
+                r#"(?i)(^|[ ._\-\[\(\{])[0-9]{3,4}x[0-9]{3,4}($|[ ._\-\]\)\}])"#,
+            )
+            .expect("dimension regex must compile"),
+            space: Regex::new(r#"\s+"#).expect("space regex must compile"),
+        }
+    })
+}
+
 fn clean_title(value: &str) -> String {
+    let regexes = clean_title_regexes();
     let mut title = replace_title_separators(value);
-    title = Regex::new(
-        r#"(?i)[\{\[\(]\s*(?:tmdb(?:id)?|douban(?:id)?|imdb(?:id)?|tvdb(?:id)?|tvmaze(?:id)?|tvrage(?:id)?|anidb(?:id)?|anilist(?:id)?|anisearch(?:id)?)\s*[-=]\s*[^\}\]\)]+[\}\]\)]"#,
-    )
-    .expect("provider tag regex must compile")
-    .replace_all(&title, " ")
-    .into_owned();
-    title = Regex::new(r#"[\{\[\(]\s*((?:18|19|20)[0-9]{2}|2100)\s*[\}\]\)]"#)
-        .expect("year tag regex must compile")
-        .replace_all(&title, " ")
-        .into_owned();
-    for token in [
-        "2160p",
-        "4k",
-        "1080p",
-        "720p",
-        "480p",
-        "hdr10+",
-        "hdr10",
-        "hdr",
-        "dovi",
-        "x264",
-        "x265",
-        "h264",
-        "h265",
-        "h 264",
-        "h 265",
-        "hevc",
-        "avc",
-        "aac",
-        "dts",
-        "dts hd",
-        "dts hd ma",
-        "ac3",
-        "eac3",
-        "ddp",
-        "ddp5.1",
-        "ddp7.1",
-        "ddp2.0",
-        "truehd",
-        "truehd5.1",
-        "truehd7.1",
-        "truehd2.0",
-        "atmos",
-        "flac",
-        "mp3",
-        "pcm",
-        "bluray",
-        "blu ray",
-        "dvd",
-        "hddvd",
-        "bdrip",
-        "web dl",
-        "web-dl",
-        "webrip",
-        "hdtv",
-        "remux",
-        "3d",
-        "fsbs",
-        "hsbs",
-        "sbs",
-        "ftab",
-        "htab",
-        "tab",
-        "sbs3d",
-        "mvc",
-        "amzn",
-        "nf",
-        "hulu",
-        "hiveweb",
-        "pure@hiveweb",
-        "ctrlhd",
-        "mteam",
-        "hq",
-        "edr",
-        "telesync",
-        "10bit",
-        "8bit",
-        "proper",
-        "repack",
-        "extended",
-        "director s cut",
-        "directors cut",
-        "multi",
-        "subs",
-    ] {
-        let pattern = Regex::new(&format!(
-            r#"(?i)(^|[ ._\-\[\(\{{]){}($|[ ._\-\]\)\}}])"#,
-            regex::escape(token)
-        ))
-        .expect("clean regex must compile");
+    title = regexes.provider_tag.replace_all(&title, " ").into_owned();
+    title = regexes.year_tag.replace_all(&title, " ").into_owned();
+    for pattern in &regexes.noise_tokens {
         title = pattern.replace_all(&title, " ").into_owned();
     }
     title = remove_nonleading_year_tokens(&title);
-    title = Regex::new(
-        r#"(?i)(^|[ ._\-\[\(\{])(?:[257](?:[ .]1|[ .]0)|10\s*bit|8\s*bit)($|[ ._\-\]\)\}])"#,
-    )
-    .expect("audio channel regex must compile")
-    .replace_all(&title, " ")
-    .into_owned();
-    title = Regex::new(r#"(?i)(^|[ ._\-\[\(\{])[0-9]{3,4}x[0-9]{3,4}($|[ ._\-\]\)\}])"#)
-        .expect("dimension regex must compile")
-        .replace_all(&title, " ")
-        .into_owned();
-    title = Regex::new(r#"\s+"#)
-        .expect("space regex must compile")
-        .replace_all(&title, " ")
-        .into_owned();
+    title = regexes.audio_channel.replace_all(&title, " ").into_owned();
+    title = regexes.dimension.replace_all(&title, " ").into_owned();
+    title = regexes.space.replace_all(&title, " ").into_owned();
     title
         .trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '.' | '_' | ','))
         .trim()
@@ -802,11 +839,16 @@ fn clean_title(value: &str) -> String {
 }
 
 fn episode_title_after_marker(stem: &str) -> Option<String> {
-    for pattern in [
-        r#"(?i)s[0-9]{1,4}[ ._\-\]]*e[0-9]{1,3}(?:[ ._\-]*(?:e|x)?[0-9]{1,3})?"#,
-        r#"(?i)[0-9]{1,4}x[0-9]{1,3}(?:[ ._\-]*(?:x|e)?[0-9]{1,3})?"#,
-    ] {
-        let regex = Regex::new(pattern).ok()?;
+    static MARKER_PATTERNS: OnceLock<[Regex; 2]> = OnceLock::new();
+    let patterns = MARKER_PATTERNS.get_or_init(|| {
+        [
+            Regex::new(r#"(?i)s[0-9]{1,4}[ ._\-\]]*e[0-9]{1,3}(?:[ ._\-]*(?:e|x)?[0-9]{1,3})?"#)
+                .expect("episode marker regex must compile"),
+            Regex::new(r#"(?i)[0-9]{1,4}x[0-9]{1,3}(?:[ ._\-]*(?:x|e)?[0-9]{1,3})?"#)
+                .expect("episode marker regex must compile"),
+        ]
+    });
+    for regex in patterns {
         if let Some(marker) = regex.find(stem) {
             let tail = stem[marker.end()..]
                 .trim_matches(|c: char| c.is_whitespace() || ".-_[](){}".contains(c));
@@ -843,8 +885,11 @@ fn replace_title_separators(value: &str) -> String {
 }
 
 fn remove_nonleading_year_tokens(value: &str) -> String {
-    let regex = Regex::new(r#"(?i)(^|[ ._\-\[\(\{])((?:18|19|20)[0-9]{2}|2100)($|[ ._\-\]\)\}])"#)
-        .expect("bare year regex must compile");
+    static BARE_YEAR_RE: OnceLock<Regex> = OnceLock::new();
+    let regex = BARE_YEAR_RE.get_or_init(|| {
+        Regex::new(r#"(?i)(^|[ ._\-\[\(\{])((?:18|19|20)[0-9]{2}|2100)($|[ ._\-\]\)\}])"#)
+            .expect("bare year regex must compile")
+    });
     regex
         .replace_all(value, |captures: &regex::Captures<'_>| {
             let Some(matched) = captures.get(0) else {

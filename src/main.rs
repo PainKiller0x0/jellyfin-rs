@@ -42,8 +42,18 @@ use app::state::{AdminHttpLogEntry, AppState, DEFAULT_USER_NAME, PlaybackDistrib
 
 const STARTUP_METADATA_BACKFILL_KEY: &str = "metadata_startup_backfill_completed";
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // 显式构建运行时并限制停机等待时长，防止后台阻塞扫描或长连接拖死 systemd/podman 优雅退出。
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to build tokio runtime")?;
+    let result = runtime.block_on(async_main());
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    result
+}
+
+async fn async_main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
@@ -414,13 +424,32 @@ async fn main() -> anyhow::Result<()> {
     info!("http api request logging enabled");
     info!("jellyfin api routes enabled");
 
-    axum::serve(
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .context("server failed")
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    tokio::select! {
+        res = server => {
+            info!("HTTP server stopped gracefully");
+            res.context("server failed")
+        }
+        _ = async {
+            if shutdown_rx.wait_for(|triggered| *triggered).await.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            tracing::warn!("graceful HTTP shutdown timed out after 2s; forcing exit");
+            Ok(())
+        }
+    }
 }
 
 async fn tagged_image_cache_response(request: Request<Body>, next: Next) -> Response {
@@ -476,7 +505,25 @@ mod http_optimization_tests {
 }
 
 async fn shutdown_signal() {
-    let _ = signal::ctrl_c().await;
+    // 同时监听 SIGINT 与 SIGTERM，确保容器或 systemd 停止时能够立即优雅退出，避免触发强制 SIGKILL。
+    #[cfg(unix)]
+    {
+        let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM signal handler");
+        tokio::select! {
+            _ = signal::ctrl_c() => {
+                info!("shutdown signal received: SIGINT");
+            }
+            _ = terminate.recv() => {
+                info!("shutdown signal received: SIGTERM");
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = signal::ctrl_c().await;
+        info!("shutdown signal received: SIGINT");
+    }
 }
 
 async fn openapi_contract_response(request: Request<Body>, next: Next) -> Response {

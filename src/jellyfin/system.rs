@@ -4245,12 +4245,14 @@ async fn revoke_device(state: &AppState, device_id: &str, now: i64) -> anyhow::R
         .await
         .context("failed to find device tokens")?;
     for token in tokens {
+        let token_hash = token.token_hash.clone();
         let mut active: access_tokens::ActiveModel = token.into();
         active.revoked_at = Set(Some(now));
         active
             .update(&state.db)
             .await
             .context("failed to revoke device tokens")?;
+        crate::jellyfin::auth::invalidate_auth_cache_for_token_hash(&token_hash);
     }
 
     state

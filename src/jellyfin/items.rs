@@ -14,7 +14,9 @@ pub use crate::jellyfin::item_queries::{
 pub use discovery::{search_hints, shows_missing, shows_next_up, similar_items};
 pub use display_prefs::{get_display_preferences, update_display_preferences};
 pub use item_detail::{
-    enrich_episode_list, enrich_item_list, enrich_resume_items, item_by_id, item_by_id_public,
+    ListEnrichOptions, enrich_episode_list, enrich_episode_list_with_options, enrich_item_list,
+    enrich_item_list_with_options, enrich_resume_items, enrich_resume_items_with_options,
+    item_by_id, item_by_id_public,
 };
 pub use item_operations::{
     add_item_tag, delete_info, delete_item_subtitle, delete_item_tag, delete_items,

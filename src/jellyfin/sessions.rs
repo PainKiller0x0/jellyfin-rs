@@ -197,15 +197,18 @@ pub async fn logout(
     };
 
     let now = now_unix();
+    let token_hash = stable_text_id(&token);
     if let Err(error) = AccessTokens::update_many()
         .col_expr(access_tokens::Column::RevokedAt, now.into())
-        .filter(access_tokens::Column::TokenHash.eq(stable_text_id(&token)))
+        .filter(access_tokens::Column::TokenHash.eq(&token_hash))
         .filter(access_tokens::Column::RevokedAt.is_null())
         .exec(&state.db)
         .await
     {
         return internal_error(error.into());
     }
+
+    crate::jellyfin::auth::invalidate_auth_cache_for_token_hash(&token_hash);
 
     state.playback_sessions.write().await.remove(&token);
     state.session_capabilities.write().await.remove(&token);

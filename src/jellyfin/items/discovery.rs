@@ -30,7 +30,10 @@ pub async fn similar_items(
     match similar_items_inner(&state.db, &item_id, limit).await {
         Ok(items) => {
             let total = items.len();
-            let items = crate::jellyfin::items::enrich_item_list(&state.db, &user_id, items).await;
+            let options = crate::jellyfin::items::ListEnrichOptions::from_query(&query);
+            let items =
+                crate::jellyfin::items::enrich_item_list_with_options(&state.db, &user_id, items, options)
+                    .await;
             Json(json!({ "Items": items, "TotalRecordCount": total, "StartIndex": 0 }))
                 .into_response()
         }
@@ -274,16 +277,42 @@ pub(super) async fn shows_next_up_response(
     let series_id = query_value(&query, &["SeriesId", "seriesId"]);
     let start_index = query_usize(&query, &["StartIndex", "startIndex"], 0);
     let limit = query_usize(&query, &["Limit", "limit"], 25).min(200);
-    match next_up_inner(&state.db, &user_id, series_id).await {
-        Ok(items) => {
-            let total = items.len();
-            let page = items
-                .into_iter()
-                .skip(start_index)
-                .take(limit)
-                .collect::<Vec<_>>();
-            let json_items =
-                crate::jellyfin::items::enrich_episode_list(&state.db, &user_id, page).await;
+    let disable_first_episode = parse_disable_first_episode(&query);
+    let enrich_options = crate::jellyfin::items::ListEnrichOptions::from_query(&query);
+
+    if let Some(series_id) = series_id {
+        match next_up_for_series(&state.db, &user_id, series_id).await {
+            Ok(items) => {
+                let total = items.len();
+                let page = items
+                    .into_iter()
+                    .skip(start_index)
+                    .take(limit)
+                    .collect::<Vec<_>>();
+                let json_items = crate::jellyfin::items::enrich_episode_list_with_options(
+                    &state.db,
+                    &user_id,
+                    page,
+                    enrich_options,
+                )
+                .await;
+                return Json(json!({ "Items": json_items, "TotalRecordCount": total, "StartIndex": start_index }))
+                    .into_response();
+            }
+            Err(error) => return internal_error(error),
+        }
+    }
+
+    match next_up_global_page(&state.db, &user_id, disable_first_episode, start_index, limit).await
+    {
+        Ok((page, total)) => {
+            let json_items = crate::jellyfin::items::enrich_episode_list_with_options(
+                &state.db,
+                &user_id,
+                page,
+                enrich_options,
+            )
+            .await;
             Json(json!({ "Items": json_items, "TotalRecordCount": total, "StartIndex": start_index }))
                 .into_response()
         }
@@ -291,6 +320,161 @@ pub(super) async fn shows_next_up_response(
     }
 }
 
+async fn next_up_global_page(
+    db: &DatabaseConnection,
+    user_id: &str,
+    disable_first_episode: bool,
+    start_index: usize,
+    limit: usize,
+) -> anyhow::Result<(Vec<MediaItem>, usize)> {
+    if limit == 0 {
+        let (_, total) = next_up_global_page_query(db, user_id, disable_first_episode, 0, 1).await?;
+        return Ok((Vec::new(), total));
+    }
+    let (items, mut total) =
+        next_up_global_page_query(db, user_id, disable_first_episode, start_index, limit).await?;
+    if items.is_empty() && start_index > 0 {
+        // 当分页偏移超出总条数时，补查一次首页第 1 条以拿到准确的 TotalRecordCount
+        let (_, total_count) =
+            next_up_global_page_query(db, user_id, disable_first_episode, 0, 1).await?;
+        total = total_count;
+    }
+    Ok((items, total))
+}
+
+async fn next_up_global_page_query(
+    db: &DatabaseConnection,
+    user_id: &str,
+    disable_first_episode: bool,
+    start_index: usize,
+    limit: usize,
+) -> anyhow::Result<(Vec<MediaItem>, usize)> {
+    // 保持 containers 与 watched_series 为 MATERIALIZED，且把 series_ud 过滤放在 r.rn = 1 之后，
+    // 避免 PostgreSQL 行数低估退化成 Nested Loop 扫描。
+    let select_sql = item_queries::media_item_select_sql("JOIN picked ON picked.id = media_items.id")
+        .replacen(" FROM media_items ", ", picked.total_count FROM media_items ", 1);
+    let sql = format!(
+        r#"WITH containers AS MATERIALIZED (
+                SELECT s.id AS parent_id,
+                       CASE WHEN s.item_type = 'Season' AND s.parent_id <> '' THEN s.parent_id ELSE s.id END AS series_id,
+                       CASE WHEN s.item_type = 'Season' THEN s.season_number ELSE NULL END AS container_season_number
+                FROM media_items s
+                LEFT JOIN media_items ser ON ser.id = s.parent_id
+                LEFT JOIN libraries lib ON lib.id = s.parent_id
+                WHERE s.is_public = 1
+                  AND (
+                      s.item_type <> 'Season'
+                      OR s.parent_id = ''
+                      OR lib.id IS NOT NULL
+                      OR ser.is_public = 1
+                  )
+            ),
+            watched_series AS MATERIALIZED (
+                SELECT c.series_id,
+                       MAX(COALESCE(ud.last_played_at, ud.updated_at)) AS last_watched_at,
+                       MAX(
+                           CASE
+                               WHEN COALESCE(ud.played, 0) = 1 OR COALESCE(ud.playback_position_ticks, 0) > 0 THEN
+                                   COALESCE(mi.season_number, c.container_season_number, 1) * 1000000::bigint
+                                   + COALESCE(mi.episode_number, 0)
+                               ELSE 0
+                           END
+                       ) AS max_played_key
+                FROM user_data ud
+                JOIN media_items mi ON mi.id = ud.item_id
+                JOIN containers c ON c.parent_id = mi.parent_id
+                WHERE ud.user_id = ?
+                  AND mi.item_type = 'Episode'
+                  AND mi.is_folder = 0
+                  AND mi.is_public = 1
+                  AND (COALESCE(ud.played, 0) = 1 OR COALESCE(ud.playback_position_ticks, 0) > 0)
+                GROUP BY c.series_id
+            ),
+            ranked AS (
+                SELECT mi.id,
+                       COALESCE(c.series_id, mi.parent_id) AS series_id,
+                       ws.last_watched_at,
+                       mi.modified_at,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY COALESCE(c.series_id, mi.parent_id)
+                           ORDER BY
+                               CASE WHEN COALESCE(mi.season_number, c.container_season_number, 1) = 0 THEN 1 ELSE 0 END ASC,
+                               COALESCE(mi.season_number, c.container_season_number, 1) ASC,
+                               mi.episode_number ASC,
+                               mi.id ASC
+                       ) AS rn
+                FROM media_items mi
+                LEFT JOIN containers c ON c.parent_id = mi.parent_id
+                LEFT JOIN libraries lib_parent ON lib_parent.id = mi.parent_id
+                LEFT JOIN user_data ud ON ud.item_id = mi.id AND ud.user_id = ?
+                LEFT JOIN watched_series ws ON ws.series_id = COALESCE(c.series_id, mi.parent_id)
+                WHERE mi.item_type = 'Episode'
+                  AND mi.is_folder = 0
+                  AND mi.is_public = 1
+                  AND mi.episode_number IS NOT NULL
+                  AND (mi.parent_id = '' OR c.parent_id IS NOT NULL OR lib_parent.id IS NOT NULL)
+                  AND COALESCE(ud.played, 0) = 0
+                  AND COALESCE(ud.playback_position_ticks, 0) = 0
+                  AND (
+                      ws.series_id IS NULL
+                      OR COALESCE(mi.season_number, c.container_season_number, 1) * 1000000::bigint + mi.episode_number > ws.max_played_key
+                  )
+                  AND (? = 0 OR ws.series_id IS NOT NULL)
+            ),
+            picked AS (
+                SELECT r.id,
+                       r.last_watched_at,
+                       r.modified_at,
+                       COUNT(*) OVER() AS total_count
+                FROM ranked r
+                LEFT JOIN user_data series_ud
+                    ON series_ud.user_id = ?
+                   AND series_ud.played = 1
+                   AND series_ud.item_id = r.series_id
+                WHERE r.rn = 1
+                  AND series_ud.item_id IS NULL
+                ORDER BY (r.last_watched_at IS NOT NULL) DESC,
+                         r.last_watched_at DESC NULLS LAST,
+                         r.modified_at DESC,
+                         r.id ASC
+                LIMIT ? OFFSET ?
+            )
+            {select_sql}
+            ORDER BY (picked.last_watched_at IS NOT NULL) DESC,
+                     picked.last_watched_at DESC NULLS LAST,
+                     picked.modified_at DESC,
+                     media_items.id ASC"#
+    );
+    let disable_flag = i64::from(disable_first_episode);
+    let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let sql_offset = i64::try_from(start_index).unwrap_or(i64::MAX);
+    let values = vec![
+        user_id.into(),
+        user_id.into(),
+        disable_flag.into(),
+        user_id.into(),
+        sql_limit.into(),
+        sql_offset.into(),
+        user_id.into(),
+    ];
+
+    let rows = db
+        .query_all_raw(crate::db::helpers::pg_statement(&sql, values))
+        .await
+        .context("failed to list next up episodes")?;
+
+    let total_count = rows
+        .first()
+        .map(|row| row.get_i64("total_count"))
+        .transpose()
+        .context("failed to read next up total_count")?
+        .and_then(|count| usize::try_from(count.max(0)).ok())
+        .unwrap_or(0);
+    let items = item_queries::decode_media_items(&rows)?;
+    Ok((items, total_count))
+}
+
+#[cfg(test)]
 async fn next_up_inner(
     db: &DatabaseConnection,
     user_id: &str,
@@ -299,55 +483,8 @@ async fn next_up_inner(
     if let Some(series_id) = series_id {
         return next_up_for_series(db, user_id, series_id).await;
     }
-
-    // 使用单次扫描 + 窗口函数计算每季最小未播集号，再仅对候选行校验父级可见性与剧集已播状态，
-    // 避免逐行关联子查询导致的 O(N^2) 扫描。
-    let sql = format!(
-        r#"WITH ranked AS (
-                SELECT mi.id,
-                       mi.parent_id,
-                       mi.episode_number,
-                       MIN(mi.episode_number) OVER (PARTITION BY mi.parent_id) AS min_episode_number
-                FROM media_items mi
-                LEFT JOIN user_data ud
-                    ON ud.item_id = mi.id AND ud.user_id = ?
-                WHERE mi.item_type = 'Episode'
-                  AND mi.is_folder = 0
-                  AND mi.is_public = 1
-                  AND mi.episode_number IS NOT NULL
-                  AND COALESCE(ud.played, 0) = 0
-                  AND COALESCE(ud.playback_position_ticks, 0) = 0
-            ),
-            picked AS (
-                SELECT r.id
-                FROM ranked r
-                LEFT JOIN media_items parent_item
-                    ON parent_item.id = r.parent_id
-                LEFT JOIN libraries lib_parent
-                    ON lib_parent.id = r.parent_id
-                LEFT JOIN user_data series_ud
-                    ON series_ud.user_id = ?
-                   AND series_ud.played = 1
-                   AND series_ud.item_id = COALESCE(
-                       CASE WHEN parent_item.item_type = 'Season' THEN parent_item.parent_id END,
-                       r.parent_id
-                   )
-                WHERE r.episode_number = r.min_episode_number
-                  AND (r.parent_id = '' OR lib_parent.id IS NOT NULL OR parent_item.is_public = 1)
-                  AND series_ud.item_id IS NULL
-            )
-            {}
-            ORDER BY media_items.modified_at DESC"#,
-        item_queries::media_item_select_sql("JOIN picked ON picked.id = media_items.id")
-    );
-    let values = vec![user_id.into(), user_id.into(), user_id.into()];
-
-    let rows = db
-        .query_all_raw(crate::db::helpers::pg_statement(&sql, values))
-        .await
-        .context("failed to list next up episodes")?;
-
-    item_queries::decode_media_items(&rows)
+    let (items, _) = next_up_global_page(db, user_id, false, 0, 200).await?;
+    Ok(items)
 }
 
 async fn next_up_for_series(
@@ -450,15 +587,22 @@ fn query_usize(query: &HashMap<String, String>, keys: &[&str], default: usize) -
         .unwrap_or(default)
 }
 
+fn parse_disable_first_episode(query: &HashMap<String, String>) -> bool {
+    query_value(query, &["DisableFirstEpisode", "disableFirstEpisode"])
+        .is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        next_up_inner, search_hints, search_hints_inner, shows_next_up, similar_items_inner,
+        next_up_global_page, next_up_inner, parse_disable_first_episode, search_hints,
+        search_hints_inner, shows_next_up, similar_items_inner,
     };
     use crate::entities::{
         genres::{self, Entity as Genres},
         media_genres::{self, Entity as MediaGenres},
         media_items::{self, Entity as MediaItems},
+        user_data::{self, Entity as UserData},
     };
     use axum::{
         body::to_bytes,
@@ -634,7 +778,8 @@ mod tests {
         .await;
 
         let global = next_up_inner(&db, "u1", None).await.unwrap();
-        assert_eq!(global.len(), 2);
+        assert_eq!(global.len(), 1);
+        assert_eq!(global[0].id, "episode-1");
         assert!(global.iter().all(|item| item.id != "episode-hidden"));
 
         let state = Arc::new(test_state(db));
@@ -654,6 +799,124 @@ mod tests {
         let items = value["Items"].as_array().unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["Id"], "episode-2");
+    }
+
+    #[test]
+    fn parses_disable_first_episode_flag() {
+        let mut query = HashMap::new();
+        assert!(!parse_disable_first_episode(&query));
+
+        query.insert("DisableFirstEpisode".to_string(), "true".to_string());
+        assert!(parse_disable_first_episode(&query));
+
+        query.clear();
+        query.insert("disableFirstEpisode".to_string(), "1".to_string());
+        assert!(parse_disable_first_episode(&query));
+    }
+
+    #[tokio::test]
+    async fn global_next_up_prioritizes_watched_series_and_handles_specials_and_disable_first() {
+        let Some(db) = crate::db::test_db().await else {
+            return;
+        };
+        insert_media_item_typed(&db, "series-a", "Watched Show", "", "Series", 1, None).await;
+        insert_season(&db, "s-a-0", "Specials", "series-a", 0).await;
+        insert_season(&db, "s-a-1", "Season 1", "series-a", 1).await;
+        insert_episode(&db, "ep-a-01", "SP1", "s-a-0", 0, 1).await;
+        insert_episode(&db, "ep-a-11", "S01E01", "s-a-1", 1, 1).await;
+        insert_episode(&db, "ep-a-12", "S01E02", "s-a-1", 1, 2).await;
+
+        insert_media_item_typed(&db, "series-b", "Fresh Show", "", "Series", 1, None).await;
+        insert_season(&db, "s-b-1", "Season 1", "series-b", 1).await;
+        insert_episode(&db, "ep-b-11", "S01E01", "s-b-1", 1, 1).await;
+
+        UserData::insert(user_data::ActiveModel {
+            user_id: Set("u1".to_string()),
+            item_id: Set("ep-a-11".to_string()),
+            is_favorite: Set(0),
+            played: Set(1),
+            playback_position_ticks: Set(0),
+            play_count: Set(1),
+            last_played_at: Set(Some(500)),
+            updated_at: Set(500),
+            ..Default::default()
+        })
+        .exec_without_returning(&db)
+        .await
+        .unwrap();
+
+        let (all_items, total) = next_up_global_page(&db, "u1", false, 0, 10).await.unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(all_items.len(), 2);
+        assert_eq!(all_items[0].id, "ep-a-12");
+        assert_eq!(all_items[1].id, "ep-b-11");
+
+        let (watched_only, watched_total) =
+            next_up_global_page(&db, "u1", true, 0, 10).await.unwrap();
+        assert_eq!(watched_total, 1);
+        assert_eq!(watched_only.len(), 1);
+        assert_eq!(watched_only[0].id, "ep-a-12");
+
+        let (past_end, past_end_total) =
+            next_up_global_page(&db, "u1", false, 5, 10).await.unwrap();
+        assert!(past_end.is_empty());
+        assert_eq!(past_end_total, 2);
+    }
+
+    async fn insert_season(
+        db: &sea_orm::DatabaseConnection,
+        id: &str,
+        title: &str,
+        series_id: &str,
+        season_number: i64,
+    ) {
+        MediaItems::insert(media_items::ActiveModel {
+            id: Set(id.to_string()),
+            title: Set(title.to_string()),
+            path: Set(id.to_string()),
+            library_id: Set(String::new()),
+            parent_id: Set(series_id.to_string()),
+            item_type: Set("Season".to_string()),
+            is_folder: Set(1),
+            is_public: Set(1),
+            season_number: Set(Some(season_number)),
+            modified_at: Set(1),
+            created_at: Set(1),
+            updated_at: Set(1),
+            ..Default::default()
+        })
+        .exec_without_returning(db)
+        .await
+        .unwrap();
+    }
+
+    async fn insert_episode(
+        db: &sea_orm::DatabaseConnection,
+        id: &str,
+        title: &str,
+        season_id: &str,
+        season_number: i64,
+        episode_number: i64,
+    ) {
+        MediaItems::insert(media_items::ActiveModel {
+            id: Set(id.to_string()),
+            title: Set(title.to_string()),
+            path: Set(id.to_string()),
+            library_id: Set(String::new()),
+            parent_id: Set(season_id.to_string()),
+            item_type: Set("Episode".to_string()),
+            is_folder: Set(0),
+            is_public: Set(1),
+            season_number: Set(Some(season_number)),
+            episode_number: Set(Some(episode_number)),
+            modified_at: Set(100),
+            created_at: Set(1),
+            updated_at: Set(1),
+            ..Default::default()
+        })
+        .exec_without_returning(db)
+        .await
+        .unwrap();
     }
 
     async fn insert_media_item(

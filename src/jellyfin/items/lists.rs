@@ -60,7 +60,13 @@ async fn list_items_response(
                     .skip(query_start_index(&query))
                     .take(query_limit(&query, usize::MAX))
                     .collect::<Vec<_>>();
-                let json_items = super::enrich_episode_list(&state.db, &user_id, page).await;
+                let json_items = super::enrich_episode_list_with_options(
+                    &state.db,
+                    &user_id,
+                    page,
+                    super::ListEnrichOptions::from_query(&query),
+                )
+                .await;
                 return Json(base_item_query_result_with_total(
                     json_items,
                     total,
@@ -75,7 +81,13 @@ async fn list_items_response(
 
     match list_media_items(&state.db, &user_id, &query).await {
         Ok((items, total)) => {
-            let json_items = super::enrich_episode_list(&state.db, &user_id, items).await;
+            let json_items = super::enrich_episode_list_with_options(
+                &state.db,
+                &user_id,
+                items,
+                super::ListEnrichOptions::from_query(&query),
+            )
+            .await;
             Json(base_item_query_result_with_total(
                 json_items,
                 total,
@@ -95,7 +107,13 @@ pub async fn latest_items(
     let parent_id = query_value(&query, &["ParentId", "parentId"]);
     match latest_media_items(&state.db, &user_id, parent_id).await {
         Ok(items) => {
-            let json_items = super::enrich_episode_list(&state.db, &user_id, items).await;
+            let json_items = super::enrich_episode_list_with_options(
+                &state.db,
+                &user_id,
+                items,
+                super::ListEnrichOptions::from_query(&query),
+            )
+            .await;
             Json(json_items).into_response()
         }
         Err(error) => internal_error(error),
@@ -111,7 +129,13 @@ pub async fn latest_items_root(
     let parent_id = query_value(&query, &["ParentId", "parentId"]);
     match latest_media_items(&state.db, &user_id, parent_id).await {
         Ok(items) => {
-            let json_items = super::enrich_episode_list(&state.db, &user_id, items).await;
+            let json_items = super::enrich_episode_list_with_options(
+                &state.db,
+                &user_id,
+                items,
+                super::ListEnrichOptions::from_query(&query),
+            )
+            .await;
             Json(json_items).into_response()
         }
         Err(error) => internal_error(error),
@@ -129,7 +153,13 @@ pub async fn resume_items(
             let start = query_start_index(&query);
             let limit = query_limit(&query, total);
             let page = items.into_iter().skip(start).take(limit).collect();
-            let enriched = super::enrich_resume_items(&state.db, &user_id, page).await;
+            let enriched = super::enrich_resume_items_with_options(
+                &state.db,
+                &user_id,
+                page,
+                super::ListEnrichOptions::from_query(&query),
+            )
+            .await;
             Json(base_item_query_result_with_total(enriched, total, start)).into_response()
         }
         Err(error) => internal_error(error),
@@ -156,7 +186,13 @@ pub async fn trailers(
     let user_id = query_user_id_or_request(&query, &request_user_id);
     match list_trailers(&state.db, &user_id, &query).await {
         Ok((items, total)) => {
-            let items = super::enrich_item_list(&state.db, &user_id, items).await;
+            let items = super::enrich_item_list_with_options(
+                &state.db,
+                &user_id,
+                items,
+                super::ListEnrichOptions::from_query(&query),
+            )
+            .await;
             Json(base_item_query_result_with_total(
                 items,
                 total,

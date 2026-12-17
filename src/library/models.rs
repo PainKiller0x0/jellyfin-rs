@@ -229,11 +229,21 @@ impl MediaItem {
     }
 
     pub fn to_jellyfin_json(&self) -> JsonValue {
-        let media_sources = if self.is_folder && self.video_type.is_none() {
-            json!([])
-        } else {
-            json!([media_source_json(self)])
-        };
+        self.to_jellyfin_json_with_media_sources(true)
+    }
+
+    /// 生成 BaseItemDto JSON，支持在列表接口按需跳过默认的 `media_source_json` 同步构造，
+    /// 避免在后续批量覆盖 `MediaSources` 或未请求 `MediaSources` 时重复同步读取 `.strm` 文件。
+    pub fn to_jellyfin_json_with_media_sources(
+        &self,
+        include_default_media_sources: bool,
+    ) -> JsonValue {
+        let media_sources =
+            if !include_default_media_sources || (self.is_folder && self.video_type.is_none()) {
+                json!([])
+            } else {
+                json!([media_source_json(self)])
+            };
 
         let media_type = match self.item_type.as_str() {
             "Audio" | "AudioBook" => Some("Audio"),
@@ -834,7 +844,7 @@ fn media_source_protocol_path_with_target(
 fn remote_strm_target(path: &str) -> Option<String> {
     let path = std::path::Path::new(path);
     crate::strm::is_strm_path(path)
-        .then(|| crate::strm::read_strm_target(path).ok())
+        .then(|| crate::strm::read_strm_target_cached(path).ok())
         .flatten()
         .filter(|target| crate::strm::is_remote_url(target))
         .map(|target| rewrite_public_strm_target(&target))

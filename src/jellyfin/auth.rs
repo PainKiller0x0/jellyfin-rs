@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
 
 use anyhow::{Context, bail};
 use axum::{
@@ -9,6 +12,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use dashmap::DashMap;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
 };
@@ -432,7 +436,10 @@ pub async fn delete_user(
             Json(json!({ "Error": "User not found" })),
         )
             .into_response(),
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            invalidate_auth_cache_for_user(&user_id);
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => internal_error(error.into()),
     }
 }
@@ -494,7 +501,10 @@ async fn update_user_response(
     };
 
     match result {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            invalidate_auth_cache_for_user(&user_id);
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => internal_error(error.into()),
     }
 }
@@ -1202,10 +1212,12 @@ async fn delete_api_key_inner(db: &DatabaseConnection, key: &str) -> anyhow::Res
         .context("failed to delete api key")?;
 
     AccessTokens::delete_many()
-        .filter(access_tokens::Column::TokenHash.eq(token_hash))
+        .filter(access_tokens::Column::TokenHash.eq(&token_hash))
         .exec(db)
         .await
         .context("failed to delete api key access token")?;
+
+    invalidate_auth_cache_for_token_hash(&token_hash);
 
     Ok(())
 }
@@ -1481,6 +1493,8 @@ async fn update_user_policy_inner(
 
     if disabled == Some(true) {
         revoke_user_tokens(db, user_id, now_unix()).await?;
+    } else {
+        invalidate_auth_cache_for_user(user_id);
     }
     Ok(())
 }
@@ -1568,7 +1582,81 @@ async fn revoke_user_tokens(
             .await
             .context("failed to revoke user tokens")?;
     }
+    invalidate_auth_cache_for_user(user_id);
     Ok(())
+}
+
+const AUTH_CACHE_TTL_SECS: i64 = 60;
+const TOKEN_LAST_USED_TOUCH_INTERVAL_SECS: i64 = 300;
+const AUTH_CACHE_MAX_ENTRIES: usize = 1024;
+
+#[derive(Clone, Debug)]
+struct CachedAuthToken {
+    user_id: String,
+    expires_at: Option<i64>,
+    cached_at: i64,
+}
+
+#[derive(Default)]
+struct AuthTokenCache {
+    entries: DashMap<String, CachedAuthToken>,
+}
+
+impl AuthTokenCache {
+    fn get(&self, token_hash: &str, now: i64) -> Option<String> {
+        let cached = self.entries.get(token_hash)?.clone();
+        let ttl_valid = now - cached.cached_at < AUTH_CACHE_TTL_SECS;
+        let token_valid = cached
+            .expires_at
+            .is_none_or(|expires_at| expires_at > now);
+        if ttl_valid && token_valid {
+            Some(cached.user_id)
+        } else {
+            self.entries.remove(token_hash);
+            None
+        }
+    }
+
+    fn insert(&self, token_hash: String, entry: CachedAuthToken) {
+        if self.entries.len() >= AUTH_CACHE_MAX_ENTRIES {
+            let now = entry.cached_at;
+            self.entries.retain(|_, cached| {
+                now - cached.cached_at < AUTH_CACHE_TTL_SECS
+                    && cached.expires_at.is_none_or(|expires_at| expires_at > now)
+            });
+            if self.entries.len() >= AUTH_CACHE_MAX_ENTRIES {
+                self.entries.clear();
+            }
+        }
+        self.entries.insert(token_hash, entry);
+    }
+
+    fn invalidate_token_hash(&self, token_hash: &str) {
+        self.entries.remove(token_hash);
+    }
+
+    fn invalidate_user(&self, user_id: &str) {
+        self.entries.retain(|_, cached| cached.user_id != user_id);
+    }
+}
+
+/// 进程内 Token 鉴权短期缓存（60 秒 TTL），避免每次请求重复查库与同步写事务。
+static AUTH_TOKEN_CACHE: OnceLock<AuthTokenCache> = OnceLock::new();
+
+fn auth_token_cache() -> &'static AuthTokenCache {
+    AUTH_TOKEN_CACHE.get_or_init(AuthTokenCache::default)
+}
+
+pub(crate) fn invalidate_auth_cache_for_token_hash(token_hash: &str) {
+    auth_token_cache().invalidate_token_hash(token_hash);
+}
+
+pub(crate) fn invalidate_auth_cache_for_user(user_id: &str) {
+    auth_token_cache().invalidate_user(user_id);
+}
+
+fn should_touch_last_used_at(last_used_at: Option<i64>, now: i64) -> bool {
+    last_used_at.is_none_or(|ts| now - ts >= TOKEN_LAST_USED_TOUCH_INTERVAL_SECS)
 }
 
 fn password_change_requires_current_password(admin_changing_other_user: bool) -> bool {
@@ -1618,6 +1706,13 @@ pub async fn authenticated_user_id(
     };
     let now = now_unix();
     let token_hash = stable_text_id(&token);
+
+    // 单元测试使用 pg_temp 与共享固定 token 并发执行，因此仅在非测试环境启用全局内存缓存。
+    #[cfg(not(test))]
+    if let Some(user_id) = auth_token_cache().get(&token_hash, now) {
+        return Ok(Some(user_id));
+    }
+
     let Some(access_token) = AccessTokens::find()
         .filter(access_tokens::Column::TokenHash.eq(&token_hash))
         .filter(access_tokens::Column::RevokedAt.is_null())
@@ -1642,26 +1737,44 @@ pub async fn authenticated_user_id(
         return Ok(None);
     };
 
-    let mut active: access_tokens::ActiveModel = access_token.into();
-    active.last_used_at = Set(Some(now));
-    active
-        .update(db)
-        .await
-        .context("failed to update access token usage")?;
+    let expires_at = access_token.expires_at;
+    if should_touch_last_used_at(access_token.last_used_at, now) {
+        let db = db.clone();
+        let raw_token = token.clone();
+        tokio::spawn(async move {
+            let mut active: access_tokens::ActiveModel = access_token.into();
+            active.last_used_at = Set(Some(now));
+            if let Err(error) = active.update(&db).await {
+                tracing::debug!("failed to update access token usage: {error:#}");
+            }
 
-    for api_key in ApiKeys::find()
-        .filter(api_keys::Column::AccessToken.eq(&token))
-        .all(db)
-        .await
-        .context("failed to find api key usage rows")?
-    {
-        let mut active: api_keys::ActiveModel = api_key.into();
-        active.last_used_at = Set(Some(now));
-        active
-            .update(db)
-            .await
-            .context("failed to update api key usage")?;
+            if let Ok(api_keys) = ApiKeys::find()
+                .filter(api_keys::Column::AccessToken.eq(&raw_token))
+                .all(&db)
+                .await
+            {
+                for api_key in api_keys {
+                    let mut active: api_keys::ActiveModel = api_key.into();
+                    active.last_used_at = Set(Some(now));
+                    if let Err(error) = active.update(&db).await {
+                        tracing::debug!("failed to update api key usage: {error:#}");
+                    }
+                }
+            }
+        });
     }
+
+    #[cfg(not(test))]
+    auth_token_cache().insert(
+        token_hash,
+        CachedAuthToken {
+            user_id: user.id.clone(),
+            expires_at,
+            cached_at: now,
+        },
+    );
+    #[cfg(test)]
+    let _ = expires_at;
 
     Ok(Some(user.id))
 }
@@ -4372,5 +4485,60 @@ mod tests {
                 supports_persistent_identifier: true,
             },
         }
+    }
+
+    #[test]
+    fn auth_token_cache_respects_ttl_expiration_and_invalidation() {
+        let cache = super::AuthTokenCache::default();
+        cache.insert(
+            "hash-1".to_string(),
+            super::CachedAuthToken {
+                user_id: "u1".to_string(),
+                expires_at: Some(200),
+                cached_at: 100,
+            },
+        );
+        cache.insert(
+            "hash-2".to_string(),
+            super::CachedAuthToken {
+                user_id: "u1".to_string(),
+                expires_at: None,
+                cached_at: 100,
+            },
+        );
+        cache.insert(
+            "hash-3".to_string(),
+            super::CachedAuthToken {
+                user_id: "u2".to_string(),
+                expires_at: None,
+                cached_at: 100,
+            },
+        );
+
+        assert_eq!(cache.get("hash-1", 159).as_deref(), Some("u1"));
+        assert_eq!(cache.get("hash-1", 160), None);
+
+        cache.invalidate_token_hash("hash-2");
+        assert_eq!(cache.get("hash-2", 120), None);
+
+        cache.invalidate_user("u2");
+        assert_eq!(cache.get("hash-3", 120), None);
+
+        cache.insert(
+            "hash-exp".to_string(),
+            super::CachedAuthToken {
+                user_id: "u1".to_string(),
+                expires_at: Some(130),
+                cached_at: 100,
+            },
+        );
+        assert_eq!(cache.get("hash-exp", 130), None);
+    }
+
+    #[test]
+    fn last_used_at_touch_is_throttled() {
+        assert!(super::should_touch_last_used_at(None, 1000));
+        assert!(!super::should_touch_last_used_at(Some(900), 1000));
+        assert!(super::should_touch_last_used_at(Some(700), 1000));
     }
 }

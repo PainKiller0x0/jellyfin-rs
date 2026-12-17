@@ -6,6 +6,7 @@ use image::{
     codecs::jpeg::JpegEncoder, imageops::FilterType,
 };
 
+#[derive(Clone)]
 pub struct ImageRequestOptions {
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -52,6 +53,24 @@ impl Default for ImageRequestOptions {
 pub fn process_image(bytes: &[u8], options: &ImageRequestOptions) -> anyhow::Result<Vec<u8>> {
     let image = image::load_from_memory(bytes).context("failed to decode source image")?;
     encode_image(resize_to_options(image, options), options)
+}
+
+/// 仅解析图片头部尺寸，避免为判断是否需要缩放而解码整张位图。
+pub fn image_dimensions_from_memory(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
+/// 判断源图尺寸是否超出请求的宽高约束。
+pub fn needs_resize(source_width: u32, source_height: u32, options: &ImageRequestOptions) -> bool {
+    if source_width == 0 || source_height == 0 {
+        return false;
+    }
+    options.width.is_some_and(|w| source_width > w)
+        || options.height.is_some_and(|h| source_height > h)
 }
 
 pub fn detect_image_extension(bytes: &[u8]) -> Option<&'static str> {
@@ -162,7 +181,8 @@ fn resize_to_options(image: DynamicImage, options: &ImageRequestOptions) -> Dyna
 
     let width = ((source_width as f64 * scale).round() as u32).max(1);
     let height = ((source_height as f64 * scale).round() as u32).max(1);
-    image.resize_exact(width, height, FilterType::Lanczos3)
+    // 使用 Triangle 滤波器大幅降低 2 核 VPS 上的大图缩放耗时。
+    image.resize_exact(width, height, FilterType::Triangle)
 }
 
 fn crop_resize(image: &DynamicImage, width: u32, height: u32) -> DynamicImage {
@@ -186,7 +206,7 @@ fn crop_resize(image: &DynamicImage, width: u32, height: u32) -> DynamicImage {
     let y = (source_height.saturating_sub(crop_height)) / 2;
     image
         .crop_imm(x, y, crop_width.max(1), crop_height.max(1))
-        .resize_exact(width, height, FilterType::Lanczos3)
+        .resize_exact(width, height, FilterType::Triangle)
 }
 
 fn encode_image(image: DynamicImage, options: &ImageRequestOptions) -> anyhow::Result<Vec<u8>> {
@@ -298,5 +318,29 @@ mod tests {
         assert_eq!(detect_image_extension(b"GIF89aextra"), Some("gif"));
         assert_eq!(detect_image_extension(b"RIFFxxxxWEBPextra"), Some("webp"));
         assert_eq!(detect_image_extension(b"not an image"), None);
+    }
+
+    #[test]
+    fn reads_dimensions_without_full_decode_and_checks_resize_need() {
+        let bytes = create_placeholder(160, 90, "dims", &ImageRequestOptions::default()).unwrap();
+        assert_eq!(image_dimensions_from_memory(&bytes), Some((160, 90)));
+
+        let fit = ImageRequestOptions {
+            width: Some(320),
+            ..ImageRequestOptions::default()
+        };
+        assert!(!needs_resize(160, 90, &fit));
+
+        let shrink_w = ImageRequestOptions {
+            width: Some(120),
+            ..ImageRequestOptions::default()
+        };
+        assert!(needs_resize(160, 90, &shrink_w));
+
+        let shrink_h = ImageRequestOptions {
+            height: Some(80),
+            ..ImageRequestOptions::default()
+        };
+        assert!(needs_resize(160, 90, &shrink_h));
     }
 }

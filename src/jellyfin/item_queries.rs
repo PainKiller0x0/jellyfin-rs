@@ -1258,17 +1258,19 @@ pub(crate) async fn attach_item_image_tags(
     db: &DatabaseConnection,
     items: &mut [MediaItem],
 ) -> anyhow::Result<()> {
-    if items.is_empty() {
+    // 跳过已提前挂载 image_tags 的条目，避免 Resume/Latest 与列表富化重复查询 image_assets。
+    let item_ids = items
+        .iter()
+        .filter(|item| item.image_tags.is_none())
+        .map(|item| item.id.as_str())
+        .collect::<Vec<_>>();
+    if item_ids.is_empty() {
         return Ok(());
     }
 
-    let item_ids = items
-        .iter()
-        .map(|item| item.id.as_str())
-        .collect::<Vec<_>>();
     let mut tags_map = batch_item_image_tags(db, &item_ids).await?;
     drop(item_ids);
-    for item in items {
+    for item in items.iter_mut().filter(|item| item.image_tags.is_none()) {
         if let Some(tags) = tags_map.remove(item.id.as_str()) {
             item.image_tags = Some(tags);
         }

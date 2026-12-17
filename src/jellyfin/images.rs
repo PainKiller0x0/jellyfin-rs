@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     path::{Path as FsPath, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock, Weak},
 };
 
 use anyhow::Context;
@@ -13,12 +13,14 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose};
+use dashmap::DashMap;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
     sea_query::OnConflict,
 };
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
+use tokio::sync::Mutex;
 
 use crate::{
     app::state::AppState,
@@ -32,7 +34,8 @@ use crate::{
         image as placeholder_image, internal_error, ok_response, wants_json_response,
     },
     library::image_processing::{
-        EncodedImageFormat, ImageRequestOptions, create_collage, create_placeholder, process_image,
+        EncodedImageFormat, ImageRequestOptions, create_collage, create_placeholder,
+        image_dimensions_from_memory, needs_resize, process_image,
     },
     library::path_utils,
     util::{now_unix, stable_text_id},
@@ -50,6 +53,59 @@ const MAX_REMOTE_IMAGE_URL_BODY_BYTES: usize = 4096;
 const MAX_IMAGE_INDEX: i64 = 255;
 const MAX_IMAGE_ID_BYTES: usize = 128;
 const COLLAGE_SOURCE_IMAGE_LIMIT: i64 = 12;
+
+/// 同 cache_key 图片处理的进程内单飞锁表，避免并发请求或重试重复编解码同一张大图。
+static IMAGE_PROCESS_LOCKS: OnceLock<DashMap<String, Weak<Mutex<()>>>> = OnceLock::new();
+
+fn acquire_image_process_lock(key: &str) -> Arc<Mutex<()>> {
+    let locks = IMAGE_PROCESS_LOCKS.get_or_init(DashMap::new);
+    if locks.len() > 256 {
+        locks.retain(|_, weak| weak.strong_count() > 0);
+    }
+    if let Some(existing) = locks.get(key).and_then(|weak| weak.upgrade()) {
+        return existing;
+    }
+    let created = Arc::new(Mutex::new(()));
+    locks.insert(key.to_string(), Arc::downgrade(&created));
+    created
+}
+
+fn can_serve_original_without_processing(
+    source_ext: Option<&str>,
+    dims: Option<(u32, u32)>,
+    explicit_format: Option<EncodedImageFormat>,
+    explicit_quality: Option<u8>,
+    options: &ImageRequestOptions,
+) -> bool {
+    if source_ext.is_none() {
+        return false;
+    }
+    let format_matches = explicit_format.is_none()
+        || matches!(
+            (explicit_format, source_ext),
+            (Some(EncodedImageFormat::Jpeg), Some("jpg"))
+                | (Some(EncodedImageFormat::Png), Some("png"))
+                | (Some(EncodedImageFormat::Webp), Some("webp"))
+        );
+    let quality_forces_reencode = explicit_quality.is_some_and(|q| q < 90);
+    format_matches
+        && !quality_forces_reencode
+        && dims.is_some_and(|(w, h)| !needs_resize(w, h, options))
+}
+
+fn build_image_response(content_type: &'static str, etag: &str, bytes: Vec<u8>) -> Response {
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    response_headers.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&bytes.len().to_string())
+            .unwrap_or_else(|_| HeaderValue::from_static("0")),
+    );
+    if let Ok(value) = HeaderValue::from_str(etag) {
+        response_headers.insert(header::ETAG, value);
+    }
+    (response_headers, Body::from(bytes)).into_response()
+}
 
 type LegacyItemImagePath = (
     String,
@@ -469,14 +525,28 @@ async fn serve_item_image(
     {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if image_format_from_query(query).is_none()
+    let explicit_format = image_format_from_query(query);
+    let explicit_quality = query_u8(query, &["Quality", "quality"]);
+    if explicit_format.is_none()
         && let Some(format) = image_format_from_path(&path)
     {
         options.format = format;
     }
 
-    // Check processed image cache before doing expensive re-processing
-    if should_process(query) {
+    let model_dims = model
+        .width
+        .zip(model.height)
+        .and_then(|(w, h)| u32::try_from(w).ok().zip(u32::try_from(h).ok()))
+        .filter(|(w, h)| *w > 0 && *h > 0);
+    // 若数据库已记录宽高且请求无需缩放/降质/转码，直接跳过缓存目录与重编码，零开销直出原图。
+    let known_passthrough = model_dims.is_some_and(|(w, h)| {
+        explicit_format.is_none()
+            && explicit_quality.is_none_or(|q| q >= 90)
+            && !needs_resize(w, h, &options)
+    });
+
+    // 如确需缩放或转换，先检查磁盘缩略图缓存并走单飞锁 + 阻塞线程池执行。
+    if should_process(query) && !known_passthrough {
         let cache_key = format!(
             "{}_{}_{}_{}_{}_{}_{}",
             item_id,
@@ -495,23 +565,10 @@ async fn serve_item_image(
         let cache_path = format!("data/image_cache/{cache_key}.{cache_ext}");
 
         if let Ok(cached_bytes) = tokio::fs::read(&cache_path).await {
-            let mut response_headers = HeaderMap::new();
-            response_headers.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static(options.format.content_type()),
-            );
-            response_headers.insert(
-                header::CONTENT_LENGTH,
-                HeaderValue::from_str(&cached_bytes.len().to_string())
-                    .unwrap_or_else(|_| HeaderValue::from_static("0")),
-            );
-            if let Ok(value) = HeaderValue::from_str(&etag) {
-                response_headers.insert(header::ETAG, value);
-            }
-            return (response_headers, Body::from(cached_bytes)).into_response();
+            return build_image_response(options.format.content_type(), &etag, cached_bytes);
         }
 
-        // Cache miss — read, process, save to cache
+        // 未命中缓存：读取原图并先通过文件头尺寸判断是否无需重编码。
         let bytes = match tokio::fs::read(&path).await {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -522,25 +579,44 @@ async fn serve_item_image(
                     .into_response();
             }
         };
-        match process_image(&bytes, &options) {
+        let source_ext = detect_image_extension(&bytes);
+        let dims = model_dims.or_else(|| image_dimensions_from_memory(&bytes));
+        if can_serve_original_without_processing(
+            source_ext,
+            dims,
+            explicit_format,
+            explicit_quality,
+            &options,
+        ) {
+            // 原图已满足客户端尺寸上限且无需降质或转码：直接原样返回，不写 image_cache 避免体积膨胀。
+            let content_type = content_type_from_extension(source_ext.unwrap_or("jpg"));
+            return build_image_response(content_type, &etag, bytes);
+        }
+
+        let lock = acquire_image_process_lock(&cache_key);
+        let _guard = lock.lock().await;
+        if let Ok(cached_bytes) = tokio::fs::read(&cache_path).await {
+            return build_image_response(options.format.content_type(), &etag, cached_bytes);
+        }
+
+        let options_for_blocking = options.clone();
+        let processed =
+            match tokio::task::spawn_blocking(move || process_image(&bytes, &options_for_blocking))
+                .await
+            {
+                Ok(result) => result,
+                Err(join_error) => Err(anyhow::anyhow!("image task join failed: {join_error}")),
+            };
+        match processed {
             Ok(processed) => {
-                // Save to cache (ignore errors)
                 let _ = tokio::fs::create_dir_all("data/image_cache").await;
-                let _ = tokio::fs::write(&cache_path, &processed).await;
-                let mut response_headers = HeaderMap::new();
-                response_headers.insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static(options.format.content_type()),
-                );
-                response_headers.insert(
-                    header::CONTENT_LENGTH,
-                    HeaderValue::from_str(&processed.len().to_string())
-                        .unwrap_or_else(|_| HeaderValue::from_static("0")),
-                );
-                if let Ok(value) = HeaderValue::from_str(&etag) {
-                    response_headers.insert(header::ETAG, value);
+                let tmp_path = format!("{cache_path}.{}.tmp", uuid::Uuid::new_v4());
+                if tokio::fs::write(&tmp_path, &processed).await.is_ok() {
+                    if tokio::fs::rename(&tmp_path, &cache_path).await.is_err() {
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
+                    }
                 }
-                return (response_headers, Body::from(processed)).into_response();
+                return build_image_response(options.format.content_type(), &etag, processed);
             }
             Err(error) => {
                 tracing::warn!(
@@ -551,7 +627,7 @@ async fn serve_item_image(
         }
     }
 
-    // No processing needed — serve original file directly
+    // 无需处理或已知直通 — 直接返回原图文件。
     let bytes = match tokio::fs::read(&path).await {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -570,18 +646,7 @@ async fn serve_item_image(
         return dynamic_image_response(db, item_id, image_type, &options).await;
     };
     let content_type = content_type_from_extension(extension);
-
-    let mut response_headers = HeaderMap::new();
-    response_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    response_headers.insert(
-        header::CONTENT_LENGTH,
-        HeaderValue::from_str(&bytes.len().to_string())
-            .unwrap_or_else(|_| HeaderValue::from_static("0")),
-    );
-    if let Ok(value) = HeaderValue::from_str(&etag) {
-        response_headers.insert(header::ETAG, value);
-    }
-    (response_headers, Body::from(bytes)).into_response()
+    build_image_response(content_type, &etag, bytes)
 }
 
 async fn image_item_id(
@@ -1348,7 +1413,7 @@ mod tests {
     use serde_json::json;
     use std::{collections::HashMap, fs};
 
-    use crate::library::image_processing::EncodedImageFormat;
+    use crate::library::image_processing::{EncodedImageFormat, ImageRequestOptions};
     use axum::{http::header, response::IntoResponse};
 
     #[test]
@@ -1593,5 +1658,48 @@ mod tests {
         .exec_without_returning(db)
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn skips_reencoding_when_original_already_fits_constraints() {
+        let mut options = ImageRequestOptions {
+            width: Some(1200),
+            height: None,
+            quality: 90,
+            format: EncodedImageFormat::Jpeg,
+        };
+        assert!(super::can_serve_original_without_processing(
+            Some("jpg"),
+            Some((1066, 1600)),
+            None,
+            None,
+            &options,
+        ));
+
+        // 目标尺寸更小、降低质量或显式转换格式时必须触发重新编码。
+        options.width = Some(400);
+        assert!(!super::can_serve_original_without_processing(
+            Some("jpg"),
+            Some((1066, 1600)),
+            None,
+            None,
+            &options,
+        ));
+
+        options.width = Some(1200);
+        assert!(!super::can_serve_original_without_processing(
+            Some("jpg"),
+            Some((1066, 1600)),
+            None,
+            Some(60),
+            &options,
+        ));
+        assert!(!super::can_serve_original_without_processing(
+            Some("jpg"),
+            Some((1066, 1600)),
+            Some(EncodedImageFormat::Webp),
+            None,
+            &options,
+        ));
     }
 }

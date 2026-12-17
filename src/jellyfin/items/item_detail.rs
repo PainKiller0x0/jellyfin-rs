@@ -224,7 +224,7 @@ async fn item_json_with_provider_ids(
     }
 
     let mut relation_map =
-        batch_item_relations(db, user_id, std::slice::from_ref(&item.id)).await?;
+        batch_item_relations(db, user_id, std::slice::from_ref(&item.id), true, true).await?;
     apply_item_relations(
         &mut value,
         relation_map.remove(&item.id).unwrap_or_default(),
@@ -979,103 +979,172 @@ async fn batch_item_relations(
     db: &DatabaseConnection,
     user_id: &str,
     item_ids: &[String],
+    include_taxonomy: bool,
+    include_people: bool,
 ) -> anyhow::Result<HashMap<String, ItemRelations>> {
     let mut result = HashMap::<String, ItemRelations>::new();
+    if item_ids.is_empty() || (!include_taxonomy && !include_people) {
+        return Ok(result);
+    }
     for chunk in item_ids.chunks(100) {
         let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            r#"SELECT mg.item_id, 'genre' AS kind, g.id, g.name
-               FROM media_genres mg JOIN genres g ON g.id = mg.genre_id
-               WHERE mg.item_id IN ({placeholders})
-               UNION ALL
-               SELECT mt.item_id, 'tag' AS kind, t.id, t.name
-               FROM media_tags mt JOIN tags t ON t.id = mt.tag_id
-               WHERE mt.item_id IN ({placeholders})
-               UNION ALL
-               SELECT ms.item_id, 'studio' AS kind, s.id, s.name
-               FROM media_studios ms JOIN studios s ON s.id = ms.studio_id
-               WHERE ms.item_id IN ({placeholders})
-               ORDER BY item_id, kind, name, id"#
-        );
-        let mut values = Vec::with_capacity(chunk.len() * 3);
-        for _ in 0..3 {
-            values.extend(chunk.iter().map(|id| id.as_str().into()));
-        }
-        let rows = db
-            .query_all_raw(crate::db::helpers::pg_statement(&sql, values))
-            .await
-            .context("failed to batch-load item relations")?;
-        for row in &rows {
-            let item_id = row.get_str("item_id")?;
-            let entry = json!({
-                "Id": row.get_str("id")?,
-                "Name": row.get_str("name")?,
-            });
-            let relations = result.entry(item_id).or_default();
-            match row.get_str("kind")?.as_str() {
-                "genre" => relations.genres.push(entry),
-                "tag" => relations.tags.push(entry),
-                "studio" => relations.studios.push(entry),
-                _ => {}
+        if include_taxonomy {
+            let sql = format!(
+                r#"SELECT mg.item_id, 'genre' AS kind, g.id, g.name
+                   FROM media_genres mg JOIN genres g ON g.id = mg.genre_id
+                   WHERE mg.item_id IN ({placeholders})
+                   UNION ALL
+                   SELECT mt.item_id, 'tag' AS kind, t.id, t.name
+                   FROM media_tags mt JOIN tags t ON t.id = mt.tag_id
+                   WHERE mt.item_id IN ({placeholders})
+                   UNION ALL
+                   SELECT ms.item_id, 'studio' AS kind, s.id, s.name
+                   FROM media_studios ms JOIN studios s ON s.id = ms.studio_id
+                   WHERE ms.item_id IN ({placeholders})
+                   ORDER BY item_id, kind, name, id"#
+            );
+            let mut values = Vec::with_capacity(chunk.len() * 3);
+            for _ in 0..3 {
+                values.extend(chunk.iter().map(|id| id.as_str().into()));
+            }
+            let rows = db
+                .query_all_raw(crate::db::helpers::pg_statement(&sql, values))
+                .await
+                .context("failed to batch-load item relations")?;
+            for row in &rows {
+                let item_id = row.get_str("item_id")?;
+                let entry = json!({
+                    "Id": row.get_str("id")?,
+                    "Name": row.get_str("name")?,
+                });
+                let relations = result.entry(item_id).or_default();
+                match row.get_str("kind")?.as_str() {
+                    "genre" => relations.genres.push(entry),
+                    "tag" => relations.tags.push(entry),
+                    "studio" => relations.studios.push(entry),
+                    _ => {}
+                }
             }
         }
 
-        let people_sql = format!(
-            r#"SELECT mp.item_id, people.id, people.name, people.tmdb_id,
-                      mp.role, mp.person_type,
-                      COALESCE(ud.is_favorite, 0) AS is_favorite,
-                      (SELECT ia.etag FROM image_assets ia
-                       WHERE ia.item_id = people.id AND ia.image_type = 'Primary'
-                       ORDER BY ia.image_index ASC, ia.id ASC LIMIT 1) AS primary_image_tag
-               FROM media_people mp
-               JOIN people ON people.id = mp.person_id
-               LEFT JOIN user_data ud ON ud.item_id = people.id AND ud.user_id = ?
-               WHERE mp.item_id IN ({placeholders})
-               ORDER BY mp.item_id, mp.sort_order ASC, people.name ASC, people.id ASC, mp.person_type ASC"#
-        );
-        let mut values: Vec<sea_orm::Value> = vec![user_id.into()];
-        values.extend(chunk.iter().map(|id| id.as_str().into()));
-        let people_rows = db
-            .query_all_raw(crate::db::helpers::pg_statement(&people_sql, values))
-            .await
-            .context("failed to batch-load item people")?;
-        for row in &people_rows {
-            let item_id = row.get_str("item_id")?;
-            let person_id = row.get_str("id")?;
-            let mut provider_ids = serde_json::Map::new();
-            if let Some(tmdb_id) = row.get_opt_str("tmdb_id")?.filter(|id| !id.is_empty()) {
-                provider_ids.insert("Tmdb".to_string(), json!(tmdb_id));
+        if include_people {
+            let people_sql = format!(
+                r#"SELECT mp.item_id, people.id, people.name, people.tmdb_id,
+                          mp.role, mp.person_type,
+                          COALESCE(ud.is_favorite, 0) AS is_favorite,
+                          (SELECT ia.etag FROM image_assets ia
+                           WHERE ia.item_id = people.id AND ia.image_type = 'Primary'
+                           ORDER BY ia.image_index ASC, ia.id ASC LIMIT 1) AS primary_image_tag
+                   FROM media_people mp
+                   JOIN people ON people.id = mp.person_id
+                   LEFT JOIN user_data ud ON ud.item_id = people.id AND ud.user_id = ?
+                   WHERE mp.item_id IN ({placeholders})
+                   ORDER BY mp.item_id, mp.sort_order ASC, people.name ASC, people.id ASC, mp.person_type ASC"#
+            );
+            let mut values: Vec<sea_orm::Value> = vec![user_id.into()];
+            values.extend(chunk.iter().map(|id| id.as_str().into()));
+            let people_rows = db
+                .query_all_raw(crate::db::helpers::pg_statement(&people_sql, values))
+                .await
+                .context("failed to batch-load item people")?;
+            for row in &people_rows {
+                let item_id = row.get_str("item_id")?;
+                let person_id = row.get_str("id")?;
+                let mut provider_ids = serde_json::Map::new();
+                if let Some(tmdb_id) = row.get_opt_str("tmdb_id")?.filter(|id| !id.is_empty()) {
+                    provider_ids.insert("Tmdb".to_string(), json!(tmdb_id));
+                }
+                let mut person = json!({
+                    "Id": person_id,
+                    "Name": row.get_str("name")?,
+                    "Role": row.get_opt_str("role")?,
+                    "Type": row.get_opt_str("person_type")?,
+                    "ProviderIds": provider_ids,
+                    "UserData": {
+                        "ItemId": person_id,
+                        "Key": person_id,
+                        "IsFavorite": row.get_i64("is_favorite").unwrap_or(0) != 0,
+                        "Played": false,
+                        "PlayCount": 0,
+                        "PlaybackPositionTicks": 0,
+                        "PlayedPercentage": null,
+                        "Rating": null,
+                        "LastPlayedDate": null,
+                        "Likes": null,
+                        "UnplayedItemCount": null,
+                    },
+                });
+                if let Some(tag) = row
+                    .get_opt_str("primary_image_tag")?
+                    .filter(|tag| !tag.is_empty())
+                {
+                    person["PrimaryImageTag"] = json!(tag);
+                }
+                result.entry(item_id).or_default().people.push(person);
             }
-            let mut person = json!({
-                "Id": person_id,
-                "Name": row.get_str("name")?,
-                "Role": row.get_opt_str("role")?,
-                "Type": row.get_opt_str("person_type")?,
-                "ProviderIds": provider_ids,
-                "UserData": {
-                    "ItemId": person_id,
-                    "Key": person_id,
-                    "IsFavorite": row.get_i64("is_favorite").unwrap_or(0) != 0,
-                    "Played": false,
-                    "PlayCount": 0,
-                    "PlaybackPositionTicks": 0,
-                    "PlayedPercentage": null,
-                    "Rating": null,
-                    "LastPlayedDate": null,
-                    "Likes": null,
-                    "UnplayedItemCount": null,
-                },
-            });
-            if let Some(tag) = row
-                .get_opt_str("primary_image_tag")?
-                .filter(|tag| !tag.is_empty())
-            {
-                person["PrimaryImageTag"] = json!(tag);
-            }
-            result.entry(item_id).or_default().people.push(person);
         }
     }
     Ok(result)
+}
+
+/// 列表接口富化选项，根据客户端 `Fields=` 按需加载关联表与媒体源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListEnrichOptions {
+    pub include_provider_ids: bool,
+    pub include_taxonomy: bool,
+    pub include_people: bool,
+    pub include_media_sources: bool,
+    pub include_part_counts: bool,
+}
+
+impl ListEnrichOptions {
+    pub const fn all() -> Self {
+        Self {
+            include_provider_ids: true,
+            include_taxonomy: true,
+            include_people: true,
+            include_media_sources: true,
+            include_part_counts: true,
+        }
+    }
+
+    pub fn from_query(query: &HashMap<String, String>) -> Self {
+        let Some(raw_fields) = query
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("Fields"))
+            .map(|(_, value)| value.trim())
+            .filter(|value| !value.is_empty())
+        else {
+            return Self::all();
+        };
+
+        let fields = raw_fields
+            .split(',')
+            .map(|field| field.trim().to_ascii_lowercase())
+            .filter(|field| !field.is_empty())
+            .collect::<std::collections::HashSet<_>>();
+        if fields.is_empty() {
+            return Self::all();
+        }
+
+        let include_media_sources =
+            fields.contains("mediasources") || fields.contains("mediastreams");
+        Self {
+            include_provider_ids: fields.contains("providerids"),
+            include_taxonomy: fields.contains("genres")
+                || fields.contains("tags")
+                || fields.contains("studios")
+                || fields.contains("genreitems")
+                || fields.contains("tagitems"),
+            include_people: fields.contains("people")
+                || fields.contains("artists")
+                || fields.contains("albumartists"),
+            include_media_sources,
+            include_part_counts: include_media_sources
+                || fields.contains("partcount")
+                || fields.contains("mediasourcecount"),
+        }
+    }
 }
 
 /// Batch-enrich BaseItemDto list items with persisted metadata relations,
@@ -1083,7 +1152,17 @@ async fn batch_item_relations(
 pub async fn enrich_item_list(
     db: &DatabaseConnection,
     user_id: &str,
+    items: Vec<MediaItem>,
+) -> Vec<Value> {
+    enrich_item_list_with_options(db, user_id, items, ListEnrichOptions::all()).await
+}
+
+/// 按 `ListEnrichOptions` 批量富化列表条目，未请求关联字段时跳过重表查询与 `.strm` 读取。
+pub async fn enrich_item_list_with_options(
+    db: &DatabaseConnection,
+    user_id: &str,
     mut items: Vec<MediaItem>,
+    options: ListEnrichOptions,
 ) -> Vec<Value> {
     // Collect unique episode parent IDs and season IDs for parent lookups.
     // Keep these IDs owned so the image-tag query and the ancestor query can
@@ -1136,14 +1215,28 @@ pub async fn enrich_item_list(
                 .unwrap_or_default()
         },
         async {
-            crate::jellyfin::item_queries::batch_item_provider_ids(db, &item_ids)
-                .await
-                .unwrap_or_default()
+            if options.include_provider_ids {
+                crate::jellyfin::item_queries::batch_item_provider_ids(db, &item_ids)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                HashMap::new()
+            }
         },
         async {
-            batch_item_relations(db, user_id, &item_ids)
+            if options.include_taxonomy || options.include_people {
+                batch_item_relations(
+                    db,
+                    user_id,
+                    &item_ids,
+                    options.include_taxonomy,
+                    options.include_people,
+                )
                 .await
                 .unwrap_or_default()
+            } else {
+                HashMap::new()
+            }
         }
     );
 
@@ -1326,16 +1419,48 @@ pub async fn enrich_item_list(
         }
     }
 
-    let media_source_map = list_media_source_map(db, user_id, &items).await;
-    let additional_part_counts = batch_additional_part_counts(db, &items).await;
+    if options.include_media_sources {
+        let strm_paths = items
+            .iter()
+            .filter(|item| !item.path.is_empty())
+            .map(|item| std::path::PathBuf::from(&item.path))
+            .filter(|path| crate::strm::is_strm_path(path))
+            .collect::<Vec<_>>();
+        if !strm_paths.is_empty() {
+            // 在阻塞线程池中一次性预热本页 `.strm` 目标缓存，避免异步线程被冷盘阻塞。
+            let _ = tokio::task::spawn_blocking(move || crate::strm::prewarm_strm_targets(strm_paths))
+                .await;
+        }
+    }
+
+    let (media_source_map, additional_part_counts) = tokio::join!(
+        async {
+            if options.include_media_sources {
+                list_media_source_map(db, user_id, &items).await
+            } else {
+                HashMap::new()
+            }
+        },
+        async {
+            if options.include_part_counts {
+                batch_additional_part_counts(db, &items).await
+            } else {
+                HashMap::new()
+            }
+        }
+    );
 
     let mut enriched_items = Vec::with_capacity(items.len());
     for item in items {
-        let mut val = item.to_jellyfin_json();
+        let need_fallback_source =
+            options.include_media_sources && !media_source_map.contains_key(&item.id);
+        let mut val = item.to_jellyfin_json_with_media_sources(need_fallback_source);
         if let Some(provider_ids) = provider_map.get(&item.id) {
             val["ProviderIds"] = provider_ids.clone();
         }
-        apply_item_relations(&mut val, relation_map.remove(&item.id).unwrap_or_default());
+        if options.include_taxonomy || options.include_people {
+            apply_item_relations(&mut val, relation_map.remove(&item.id).unwrap_or_default());
+        }
         if item.item_type == "Episode" {
             if let Some(parent_info) = parent_info_map.get(&item.parent_id) {
                 apply_episode_parent_info(
@@ -1393,7 +1518,16 @@ pub async fn enrich_episode_list(
     user_id: &str,
     items: Vec<MediaItem>,
 ) -> Vec<Value> {
-    enrich_item_list(db, user_id, items).await
+    enrich_item_list_with_options(db, user_id, items, ListEnrichOptions::all()).await
+}
+
+pub async fn enrich_episode_list_with_options(
+    db: &DatabaseConnection,
+    user_id: &str,
+    items: Vec<MediaItem>,
+    options: ListEnrichOptions,
+) -> Vec<Value> {
+    enrich_item_list_with_options(db, user_id, items, options).await
 }
 
 async fn list_media_source_map(
@@ -1472,6 +1606,15 @@ pub async fn enrich_resume_items(
     user_id: &str,
     items: Vec<MediaItem>,
 ) -> Vec<Value> {
+    enrich_resume_items_with_options(db, user_id, items, ListEnrichOptions::all()).await
+}
+
+pub async fn enrich_resume_items_with_options(
+    db: &DatabaseConnection,
+    user_id: &str,
+    items: Vec<MediaItem>,
+    options: ListEnrichOptions,
+) -> Vec<Value> {
     let item_state = items
         .iter()
         .map(|item| {
@@ -1483,7 +1626,7 @@ pub async fn enrich_resume_items(
             )
         })
         .collect::<Vec<_>>();
-    let mut values = enrich_item_list(db, user_id, items).await;
+    let mut values = enrich_item_list_with_options(db, user_id, items, options).await;
     for (value, (is_episode, runtime_ticks, played_percentage, playback_position_ticks)) in
         values.iter_mut().zip(item_state)
     {
@@ -2362,5 +2505,53 @@ mod tests {
             json!([{"Id": "album-artist-1", "Name": "Album Artist"}])
         );
         assert_eq!(value["People"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn list_enrich_options_parses_client_fields() {
+        let empty = std::collections::HashMap::new();
+        assert_eq!(
+            super::ListEnrichOptions::from_query(&empty),
+            super::ListEnrichOptions::all()
+        );
+
+        let resume_query = std::collections::HashMap::from([(
+            "Fields".to_string(),
+            "BasicSyncInfo,CanDelete,Container,PrimaryImageAspectRatio,ProductionYear".to_string(),
+        )]);
+        assert_eq!(
+            super::ListEnrichOptions::from_query(&resume_query),
+            super::ListEnrichOptions {
+                include_provider_ids: false,
+                include_taxonomy: false,
+                include_people: false,
+                include_media_sources: false,
+                include_part_counts: false,
+            }
+        );
+
+        let next_up_query = std::collections::HashMap::from([(
+            "fields".to_string(),
+            "PrimaryImageAspectRatio,DateCreated,BasicSyncInfo,Path,MediaSourceCount".to_string(),
+        )]);
+        assert_eq!(
+            super::ListEnrichOptions::from_query(&next_up_query),
+            super::ListEnrichOptions {
+                include_provider_ids: false,
+                include_taxonomy: false,
+                include_people: false,
+                include_media_sources: false,
+                include_part_counts: true,
+            }
+        );
+
+        let episodes_query = std::collections::HashMap::from([(
+            "Fields".to_string(),
+            "CanDelete,People,Genres,MediaStreams,MediaSources,ProviderIds".to_string(),
+        )]);
+        assert_eq!(
+            super::ListEnrichOptions::from_query(&episodes_query),
+            super::ListEnrichOptions::all()
+        );
     }
 }

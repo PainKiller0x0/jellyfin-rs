@@ -84,7 +84,12 @@ pub(crate) fn online_cpu_count() -> usize {
 }
 
 fn foreground_max_connections() -> u32 {
-    4
+    // 默认提供 12 个前台连接，防止冷启动并发请求叠加内部 join! 在小连接池上排队。
+    std::env::var("JELLYFIN_RS_DB_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(12)
+        .clamp(4, 32)
 }
 
 fn background_max_connections() -> u32 {

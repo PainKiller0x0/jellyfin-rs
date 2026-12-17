@@ -1,4 +1,20 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
+
+use dashmap::DashMap;
+
+const STRM_TARGET_CACHE_TTL: Duration = Duration::from_secs(60);
+const STRM_TARGET_CACHE_MAX_ENTRIES: usize = 8192;
+
+/// 仅用于列表 DTO 序列化的 `.strm` 目标短时只读缓存，避免同一批次重复同步读盘。
+static STRM_TARGET_CACHE: OnceLock<DashMap<PathBuf, (Instant, String)>> = OnceLock::new();
+
+fn strm_target_cache() -> &'static DashMap<PathBuf, (Instant, String)> {
+    STRM_TARGET_CACHE.get_or_init(DashMap::new)
+}
 
 pub fn is_strm_path(path: &Path) -> bool {
     path.extension()
@@ -17,6 +33,46 @@ pub fn read_strm_target(strm_path: &Path) -> anyhow::Result<String> {
         return Ok(target.to_string());
     }
     anyhow::bail!("empty STRM file: {}", strm_path.display());
+}
+
+/// 读取 `.strm` 目标并按短时 TTL 缓存；实际播放路径请仍使用 `read_strm_target` 确保实时准确。
+pub fn read_strm_target_cached(strm_path: &Path) -> anyhow::Result<String> {
+    let cache = strm_target_cache();
+    let now = Instant::now();
+    if let Some(entry) = cache.get(strm_path) {
+        if now.saturating_duration_since(entry.0) < STRM_TARGET_CACHE_TTL {
+            return Ok(entry.1.clone());
+        }
+    }
+
+    let target = read_strm_target(strm_path)?;
+    if cache.len() >= STRM_TARGET_CACHE_MAX_ENTRIES {
+        cache.retain(|_, (cached_at, _)| {
+            now.saturating_duration_since(*cached_at) < STRM_TARGET_CACHE_TTL
+        });
+        if cache.len() >= STRM_TARGET_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
+    }
+    cache.insert(strm_path.to_path_buf(), (now, target.clone()));
+    Ok(target)
+}
+
+/// 在阻塞线程池中批量预热 `.strm` 目标缓存，避免异步工作线程被冷盘 IO 阻塞。
+pub fn prewarm_strm_targets(paths: Vec<PathBuf>) {
+    let cache = strm_target_cache();
+    let now = Instant::now();
+    for path in paths {
+        if !is_strm_path(&path) {
+            continue;
+        }
+        let fresh = cache
+            .get(&path)
+            .is_some_and(|entry| now.saturating_duration_since(entry.0) < STRM_TARGET_CACHE_TTL);
+        if !fresh {
+            let _ = read_strm_target_cached(&path);
+        }
+    }
 }
 
 pub fn resolve_strm_path(strm_path: &Path) -> anyhow::Result<PathBuf> {
@@ -132,6 +188,34 @@ mod tests {
         std::fs::write(&path, format!("file://{}", target.display())).unwrap();
 
         assert_eq!(resolve_strm_path(&path).unwrap(), target);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn caches_and_prewarms_strm_target_entries() {
+        let root =
+            std::env::temp_dir().join(format!("jellyfin-rs-strm-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("cached.strm");
+        std::fs::write(&path, "https://example.test/one.mp4\n").unwrap();
+
+        prewarm_strm_targets(vec![path.clone(), root.join("ignored.mkv")]);
+        assert_eq!(
+            read_strm_target_cached(&path).unwrap(),
+            "https://example.test/one.mp4"
+        );
+
+        // 在 TTL 内即使文件被更新或删除，缓存读接口应直接命中内存结果。
+        std::fs::write(&path, "https://example.test/two.mp4\n").unwrap();
+        assert_eq!(
+            read_strm_target_cached(&path).unwrap(),
+            "https://example.test/one.mp4"
+        );
+        assert_eq!(
+            read_strm_target(&path).unwrap(),
+            "https://example.test/two.mp4"
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }

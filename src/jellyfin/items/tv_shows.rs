@@ -120,7 +120,13 @@ pub async fn show_seasons(
                 .skip(start_index)
                 .take(limit)
                 .collect::<Vec<_>>();
-            let mut json_items = super::enrich_item_list(&state.db, &user_id, page).await;
+            let mut json_items = super::enrich_item_list_with_options(
+                &state.db,
+                &user_id,
+                page,
+                super::ListEnrichOptions::from_query(&query),
+            )
+            .await;
             for item in &mut json_items {
                 if let Some(id) = item.get("Id").and_then(Value::as_str)
                     && let Some((episode_count, played_count)) = virtual_counts.get(id)
@@ -167,7 +173,13 @@ pub async fn show_episodes(
                 .skip(start_index)
                 .take(limit)
                 .collect::<Vec<_>>();
-            let json_items = super::enrich_episode_list(&state.db, &user_id, page).await;
+            let json_items = super::enrich_episode_list_with_options(
+                &state.db,
+                &user_id,
+                page,
+                super::ListEnrichOptions::from_query(&query),
+            )
+            .await;
             Json(json!({ "Items": json_items, "TotalRecordCount": total, "StartIndex": start_index }))
                 .into_response()
         }

@@ -1028,18 +1028,29 @@ async fn batch_item_relations(
         }
 
         if include_people {
+            // 先物化匹配演职员并提取去重 person_id 列表，再用 DISTINCT ON 批量取主图，消除逐行关联子查询。
             let people_sql = format!(
-                r#"SELECT mp.item_id, people.id, people.name, people.tmdb_id,
-                          mp.role, mp.person_type,
-                          COALESCE(ud.is_favorite, 0) AS is_favorite,
-                          (SELECT ia.etag FROM image_assets ia
-                           WHERE ia.item_id = people.id AND ia.image_type = 'Primary'
-                           ORDER BY ia.image_index ASC, ia.id ASC LIMIT 1) AS primary_image_tag
-                   FROM media_people mp
-                   JOIN people ON people.id = mp.person_id
-                   LEFT JOIN user_data ud ON ud.item_id = people.id AND ud.user_id = ?
-                   WHERE mp.item_id IN ({placeholders})
-                   ORDER BY mp.item_id, mp.sort_order ASC, people.name ASC, people.id ASC, mp.person_type ASC"#
+                r#"WITH matched AS MATERIALIZED (
+                       SELECT mp.item_id, people.id, people.name, people.tmdb_id,
+                              mp.role, mp.person_type, mp.sort_order,
+                              COALESCE(ud.is_favorite, 0) AS is_favorite
+                       FROM media_people mp
+                       JOIN people ON people.id = mp.person_id
+                       LEFT JOIN user_data ud ON ud.item_id = people.id AND ud.user_id = ?
+                       WHERE mp.item_id IN ({placeholders})
+                   ),
+                   person_tags AS (
+                       SELECT DISTINCT ON (ia.item_id) ia.item_id, ia.etag
+                       FROM image_assets ia
+                       WHERE ia.item_id IN (SELECT DISTINCT id FROM matched)
+                         AND ia.image_type = 'Primary'
+                       ORDER BY ia.item_id, ia.image_index ASC, ia.id ASC
+                   )
+                   SELECT m.item_id, m.id, m.name, m.tmdb_id, m.role, m.person_type,
+                          m.is_favorite, pt.etag AS primary_image_tag
+                   FROM matched m
+                   LEFT JOIN person_tags pt ON pt.item_id = m.id
+                   ORDER BY m.item_id, m.sort_order ASC, m.name ASC, m.id ASC, m.person_type ASC"#
             );
             let mut values: Vec<sea_orm::Value> = vec![user_id.into()];
             values.extend(chunk.iter().map(|id| id.as_str().into()));
@@ -1208,7 +1219,13 @@ pub async fn enrich_item_list_with_options(
     parent_image_ids.sort();
     parent_image_ids.dedup();
     let item_ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
-    let (parent_image_tags, provider_map, mut relation_map) = tokio::join!(
+    let (
+        parent_image_tags,
+        provider_map,
+        mut relation_map,
+        media_source_map,
+        additional_part_counts,
+    ) = tokio::join!(
         async {
             crate::jellyfin::item_queries::batch_item_image_tags(db, &parent_image_ids)
                 .await
@@ -1234,6 +1251,33 @@ pub async fn enrich_item_list_with_options(
                 )
                 .await
                 .unwrap_or_default()
+            } else {
+                HashMap::new()
+            }
+        },
+        async {
+            if options.include_media_sources {
+                let strm_paths = items
+                    .iter()
+                    .filter(|item| !item.path.is_empty())
+                    .map(|item| std::path::PathBuf::from(&item.path))
+                    .filter(|path| crate::strm::is_strm_path(path))
+                    .collect::<Vec<_>>();
+                if !strm_paths.is_empty() {
+                    // 在阻塞线程池中预先填充本页 `.strm` 目标缓存，与其它关联查询并发执行。
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::strm::prewarm_strm_targets(strm_paths)
+                    })
+                    .await;
+                }
+                list_media_source_map(db, user_id, &items).await
+            } else {
+                HashMap::new()
+            }
+        },
+        async {
+            if options.include_part_counts {
+                batch_additional_part_counts(db, &items).await
             } else {
                 HashMap::new()
             }
@@ -1418,37 +1462,6 @@ pub async fn enrich_item_list_with_options(
             }
         }
     }
-
-    if options.include_media_sources {
-        let strm_paths = items
-            .iter()
-            .filter(|item| !item.path.is_empty())
-            .map(|item| std::path::PathBuf::from(&item.path))
-            .filter(|path| crate::strm::is_strm_path(path))
-            .collect::<Vec<_>>();
-        if !strm_paths.is_empty() {
-            // 在阻塞线程池中一次性预热本页 `.strm` 目标缓存，避免异步线程被冷盘阻塞。
-            let _ = tokio::task::spawn_blocking(move || crate::strm::prewarm_strm_targets(strm_paths))
-                .await;
-        }
-    }
-
-    let (media_source_map, additional_part_counts) = tokio::join!(
-        async {
-            if options.include_media_sources {
-                list_media_source_map(db, user_id, &items).await
-            } else {
-                HashMap::new()
-            }
-        },
-        async {
-            if options.include_part_counts {
-                batch_additional_part_counts(db, &items).await
-            } else {
-                HashMap::new()
-            }
-        }
-    );
 
     let mut enriched_items = Vec::with_capacity(items.len());
     for item in items {

@@ -53,6 +53,39 @@ const MAX_REMOTE_IMAGE_URL_BODY_BYTES: usize = 4096;
 const MAX_IMAGE_INDEX: i64 = 255;
 const MAX_IMAGE_ID_BYTES: usize = 128;
 const COLLAGE_SOURCE_IMAGE_LIMIT: i64 = 12;
+const AUTO_SLIM_MIN_BYTES: usize = 180 * 1024;
+const AUTO_SLIM_JPEG_QUALITY: u8 = 78;
+
+/// 为大体积 JPEG 海报/背景图生成自动瘦身参数，将详情页原图压至约 80–150 KB。
+fn auto_slim_options(
+    image_type: &str,
+    explicit_format: Option<EncodedImageFormat>,
+    explicit_quality: Option<u8>,
+    options: &ImageRequestOptions,
+) -> Option<ImageRequestOptions> {
+    if explicit_format.is_some()
+        || explicit_quality.is_some()
+        || options.format != EncodedImageFormat::Jpeg
+    {
+        return None;
+    }
+    let width_cap = match image_type {
+        "Primary" => 900,
+        "Backdrop" | "Art" | "Banner" => 1280,
+        "Thumb" | "Screenshot" => 800,
+        _ => return None,
+    };
+    let width = options
+        .width
+        .map(|w| w.min(width_cap))
+        .or_else(|| options.height.is_none().then_some(width_cap));
+    Some(ImageRequestOptions {
+        width,
+        height: options.height,
+        quality: AUTO_SLIM_JPEG_QUALITY,
+        format: EncodedImageFormat::Jpeg,
+    })
+}
 
 /// 同 cache_key 图片处理的进程内单飞锁表，避免并发请求或重试重复编解码同一张大图。
 static IMAGE_PROCESS_LOCKS: OnceLock<DashMap<String, Weak<Mutex<()>>>> = OnceLock::new();
@@ -533,31 +566,36 @@ async fn serve_item_image(
         options.format = format;
     }
 
+    let slim_options = auto_slim_options(image_type, explicit_format, explicit_quality, &options);
+    let effective_options = slim_options.as_ref().unwrap_or(&options);
+    let may_process = should_process(query) || slim_options.is_some();
+
     let model_dims = model
         .width
         .zip(model.height)
         .and_then(|(w, h)| u32::try_from(w).ok().zip(u32::try_from(h).ok()))
         .filter(|(w, h)| *w > 0 && *h > 0);
-    // 若数据库已记录宽高且请求无需缩放/降质/转码，直接跳过缓存目录与重编码，零开销直出原图。
-    let known_passthrough = model_dims.is_some_and(|(w, h)| {
-        explicit_format.is_none()
-            && explicit_quality.is_none_or(|q| q >= 90)
-            && !needs_resize(w, h, &options)
-    });
+    // 仅在无需自动瘦身且 DB 宽高满足约束时直接跳过缓存目录与重编码。
+    let known_passthrough = slim_options.is_none()
+        && model_dims.is_some_and(|(w, h)| {
+            explicit_format.is_none()
+                && explicit_quality.is_none_or(|q| q >= 90)
+                && !needs_resize(w, h, &options)
+        });
 
-    // 如确需缩放或转换，先检查磁盘缩略图缓存并走单飞锁 + 阻塞线程池执行。
-    if should_process(query) && !known_passthrough {
+    // 如需缩放、格式/质量转换或自动瘦身，先检查磁盘缓存并走单飞锁 + 阻塞线程池执行。
+    if may_process && !known_passthrough {
         let cache_key = format!(
             "{}_{}_{}_{}_{}_{}_{}",
             item_id,
             image_type,
             image_index,
-            options.width.unwrap_or(0),
-            options.height.unwrap_or(0),
-            options.quality,
+            effective_options.width.unwrap_or(0),
+            effective_options.height.unwrap_or(0),
+            effective_options.quality,
             sanitize_file_part(&etag),
         );
-        let cache_ext = match options.format {
+        let cache_ext = match effective_options.format {
             EncodedImageFormat::Jpeg => "jpg",
             EncodedImageFormat::Png => "png",
             EncodedImageFormat::Webp => "webp",
@@ -565,10 +603,14 @@ async fn serve_item_image(
         let cache_path = format!("data/image_cache/{cache_key}.{cache_ext}");
 
         if let Ok(cached_bytes) = tokio::fs::read(&cache_path).await {
-            return build_image_response(options.format.content_type(), &etag, cached_bytes);
+            return build_image_response(
+                effective_options.format.content_type(),
+                &etag,
+                cached_bytes,
+            );
         }
 
-        // 未命中缓存：读取原图并先通过文件头尺寸判断是否无需重编码。
+        // 未命中缓存：读取原图并判断是直接透传原文件还是触发缩放/瘦身压缩。
         let bytes = match tokio::fs::read(&path).await {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -581,14 +623,20 @@ async fn serve_item_image(
         };
         let source_ext = detect_image_extension(&bytes);
         let dims = model_dims.or_else(|| image_dimensions_from_memory(&bytes));
-        if can_serve_original_without_processing(
-            source_ext,
-            dims,
-            explicit_format,
-            explicit_quality,
-            &options,
-        ) {
-            // 原图已满足客户端尺寸上限且无需降质或转码：直接原样返回，不写 image_cache 避免体积膨胀。
+        let needs_auto_slim = slim_options.is_some()
+            && source_ext == Some("jpg")
+            && bytes.len() > AUTO_SLIM_MIN_BYTES;
+        if !needs_auto_slim
+            && (!should_process(query)
+                || can_serve_original_without_processing(
+                    source_ext,
+                    dims,
+                    explicit_format,
+                    explicit_quality,
+                    &options,
+                ))
+        {
+            // 小图或已满足约束的原图直接原样返回，不写 image_cache 避免额外开销。
             let content_type = content_type_from_extension(source_ext.unwrap_or("jpg"));
             return build_image_response(content_type, &etag, bytes);
         }
@@ -596,10 +644,17 @@ async fn serve_item_image(
         let lock = acquire_image_process_lock(&cache_key);
         let _guard = lock.lock().await;
         if let Ok(cached_bytes) = tokio::fs::read(&cache_path).await {
-            return build_image_response(options.format.content_type(), &etag, cached_bytes);
+            return build_image_response(
+                effective_options.format.content_type(),
+                &etag,
+                cached_bytes,
+            );
         }
 
-        let options_for_blocking = options.clone();
+        let original_len = bytes.len();
+        let resize_required =
+            should_process(query) && dims.is_some_and(|(w, h)| needs_resize(w, h, &options));
+        let options_for_blocking = effective_options.clone();
         let processed =
             match tokio::task::spawn_blocking(move || process_image(&bytes, &options_for_blocking))
                 .await
@@ -609,6 +664,12 @@ async fn serve_item_image(
             };
         match processed {
             Ok(processed) => {
+                if !resize_required && processed.len() >= original_len {
+                    // 未要求缩放且重新压缩反而变大时直接返回原图，不写入缓存。
+                    let fallback = tokio::fs::read(&path).await.unwrap_or(processed);
+                    let content_type = content_type_from_extension(source_ext.unwrap_or("jpg"));
+                    return build_image_response(content_type, &etag, fallback);
+                }
                 let _ = tokio::fs::create_dir_all("data/image_cache").await;
                 let tmp_path = format!("{cache_path}.{}.tmp", uuid::Uuid::new_v4());
                 if tokio::fs::write(&tmp_path, &processed).await.is_ok() {
@@ -616,13 +677,17 @@ async fn serve_item_image(
                         let _ = tokio::fs::remove_file(&tmp_path).await;
                     }
                 }
-                return build_image_response(options.format.content_type(), &etag, processed);
+                return build_image_response(
+                    effective_options.format.content_type(),
+                    &etag,
+                    processed,
+                );
             }
             Err(error) => {
                 tracing::warn!(
                     "invalid image asset for {item_id}:{image_type}:{image_index}: {error:#}"
                 );
-                return dynamic_image_response(db, item_id, image_type, &options).await;
+                return dynamic_image_response(db, item_id, image_type, effective_options).await;
             }
         }
     }
@@ -1701,5 +1766,49 @@ mod tests {
             None,
             &options,
         ));
+    }
+
+    #[test]
+    fn auto_slim_options_caps_large_jpeg_types_and_respects_explicit_params() {
+        let base = ImageRequestOptions {
+            width: None,
+            height: None,
+            quality: 90,
+            format: EncodedImageFormat::Jpeg,
+        };
+        let slim_primary = super::auto_slim_options("Primary", None, None, &base).unwrap();
+        assert_eq!(slim_primary.width, Some(900));
+        assert_eq!(slim_primary.height, None);
+        assert_eq!(slim_primary.quality, 78);
+
+        let mut wide_primary = base.clone();
+        wide_primary.width = Some(1200);
+        let slim_wide = super::auto_slim_options("Primary", None, None, &wide_primary).unwrap();
+        assert_eq!(slim_wide.width, Some(900));
+        assert_eq!(slim_wide.quality, 78);
+
+        let mut small_primary = base.clone();
+        small_primary.width = Some(400);
+        let slim_small = super::auto_slim_options("Primary", None, None, &small_primary).unwrap();
+        assert_eq!(slim_small.width, Some(400));
+        assert_eq!(slim_small.quality, 78);
+
+        let slim_backdrop = super::auto_slim_options("Backdrop", None, None, &base).unwrap();
+        assert_eq!(slim_backdrop.width, Some(1280));
+        assert_eq!(slim_backdrop.quality, 78);
+
+        assert!(super::auto_slim_options("Logo", None, None, &base).is_none());
+        let png_logo = ImageRequestOptions {
+            width: None,
+            height: None,
+            quality: 90,
+            format: EncodedImageFormat::Png,
+        };
+        assert!(super::auto_slim_options("Primary", None, None, &png_logo).is_none());
+        assert!(super::auto_slim_options("Primary", None, Some(100), &base).is_none());
+        assert!(
+            super::auto_slim_options("Primary", Some(EncodedImageFormat::Png), None, &base)
+                .is_none()
+        );
     }
 }

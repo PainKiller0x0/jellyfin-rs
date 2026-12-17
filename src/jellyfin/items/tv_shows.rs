@@ -152,13 +152,10 @@ pub async fn show_episodes(
     let start_index = query_usize(&query, &["StartIndex", "startIndex"], 0);
     let limit = query_limit(&query);
     let result = if let Some(season_id) = query_value(&query, &["SeasonId", "seasonId"]) {
-        match resolve_flat_season_id(&state.db, &user_id, season_id).await {
-            Ok(Some((series_id, _))) if series_id == show_id => {
-                flat_season_episodes_for_id(&state.db, &user_id, season_id)
-                    .await
-                    .map(|items| items.unwrap_or_default())
+        match resolve_flat_season_for_series(&state.db, &user_id, &show_id, season_id).await {
+            Ok(Some(season_number)) => {
+                child_episodes_for_season_number(&state.db, &user_id, &show_id, season_number).await
             }
-            Ok(Some(_)) => Ok(Vec::new()),
             Ok(None) => child_items_by_type(&state.db, &user_id, season_id, "Episode").await,
             Err(error) => Err(error),
         }
@@ -236,6 +233,54 @@ pub(crate) async fn resolve_flat_season_id(
             {
                 return Ok(Some((series_id, number)));
             }
+        }
+    }
+    Ok(None)
+}
+
+/// 仅查询指定 `show_id` 下扁平季编号，避免全库扫描无 Season 剧集。
+async fn resolve_flat_season_for_series(
+    db: &sea_orm::DatabaseConnection,
+    user_id: &str,
+    show_id: &str,
+    season_id: &str,
+) -> anyhow::Result<Option<i64>> {
+    if uuid::Uuid::parse_str(season_id).is_err() && !season_id.starts_with(FLAT_SEASON_ID_PREFIX) {
+        return Ok(None);
+    }
+    let Some(series) = item_queries::find_media_item(db, user_id, show_id).await? else {
+        return Ok(None);
+    };
+    if series.item_type != "Series" {
+        return Ok(None);
+    }
+    let episode_visible = item_queries::visible_media_item_sql("episode");
+    let season_visible = item_queries::visible_media_item_sql("season");
+    let sql = format!(
+        "SELECT DISTINCT COALESCE(episode.season_number, 0) AS season_number
+         FROM media_items episode
+         WHERE episode.parent_id = ?
+           AND episode.item_type = 'Episode'
+           AND {episode_visible}
+           AND NOT EXISTS (
+               SELECT 1 FROM media_items season
+               WHERE season.parent_id = ?
+                 AND season.item_type = 'Season'
+                 AND {season_visible}
+           )"
+    );
+    let rows = db
+        .query_all_raw(crate::db::helpers::pg_statement(
+            &sql,
+            vec![show_id.into(), show_id.into()],
+        ))
+        .await?;
+    for row in rows {
+        let number = row.get_i64("season_number")?;
+        if season_id == flat_season_id(show_id, number)
+            || season_id == format!("{FLAT_SEASON_ID_PREFIX}{show_id}-{number}")
+        {
+            return Ok(Some(number));
         }
     }
     Ok(None)
@@ -320,20 +365,12 @@ pub(crate) async fn flat_season_episodes_for_id(
     else {
         return Ok(None);
     };
-    let flat_seasons = flat_season_items(db, user_id, &series_id).await?;
-    if !flat_seasons
-        .iter()
-        .any(|season| season.item.season_number == Some(season_number))
-    {
+    let episodes =
+        child_episodes_for_season_number(db, user_id, &series_id, season_number).await?;
+    if episodes.is_empty() {
         return Ok(None);
     }
-    let episodes = child_items_by_type(db, user_id, &series_id, "Episode").await?;
-    Ok(Some(
-        episodes
-            .into_iter()
-            .filter(|episode| episode.season_number.unwrap_or(0) == season_number)
-            .collect(),
-    ))
+    Ok(Some(episodes))
 }
 
 pub(crate) async fn flat_season_json_by_id(
@@ -394,6 +431,25 @@ async fn child_items_by_type(
     parent_id: &str,
     item_type: &str,
 ) -> anyhow::Result<Vec<MediaItem>> {
+    child_items_by_type_filtered(db, user_id, parent_id, item_type, None).await
+}
+
+async fn child_episodes_for_season_number(
+    db: &sea_orm::DatabaseConnection,
+    user_id: &str,
+    parent_id: &str,
+    season_number: i64,
+) -> anyhow::Result<Vec<MediaItem>> {
+    child_items_by_type_filtered(db, user_id, parent_id, "Episode", Some(season_number)).await
+}
+
+async fn child_items_by_type_filtered(
+    db: &sea_orm::DatabaseConnection,
+    user_id: &str,
+    parent_id: &str,
+    item_type: &str,
+    season_number: Option<i64>,
+) -> anyhow::Result<Vec<MediaItem>> {
     let order = if item_type == "Episode" {
         "ORDER BY media_items.season_number ASC, media_items.episode_number ASC"
     } else if item_type == "Season" {
@@ -401,13 +457,22 @@ async fn child_items_by_type(
     } else {
         "ORDER BY media_items.title ASC"
     };
+    let season_filter = if season_number.is_some() {
+        " AND COALESCE(media_items.season_number, 0) = ?"
+    } else {
+        ""
+    };
+    let mut values: Vec<sea_orm::Value> = vec![user_id.into(), parent_id.into(), item_type.into()];
+    if let Some(number) = season_number {
+        values.push(number.into());
+    }
     let rows = db
         .query_all_raw(crate::db::helpers::pg_statement(
             &crate::jellyfin::item_queries::media_item_select_sql(&format!(
-                "WHERE media_items.parent_id = ? AND media_items.item_type = ? AND {} {order}",
+                "WHERE media_items.parent_id = ? AND media_items.item_type = ? AND {}{season_filter} {order}",
                 item_queries::visible_media_item_sql("media_items")
             )),
-            vec![user_id.into(), parent_id.into(), item_type.into()],
+            values,
         ))
         .await
         .with_context(|| format!("failed to list {item_type} children for: {parent_id}"))?;

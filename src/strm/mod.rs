@@ -6,7 +6,7 @@ use std::{
 
 use dashmap::DashMap;
 
-const STRM_TARGET_CACHE_TTL: Duration = Duration::from_secs(60);
+const STRM_TARGET_CACHE_TTL: Duration = Duration::from_secs(300);
 const STRM_TARGET_CACHE_MAX_ENTRIES: usize = 8192;
 
 /// 仅用于列表 DTO 序列化的 `.strm` 目标短时只读缓存，避免同一批次重复同步读盘。

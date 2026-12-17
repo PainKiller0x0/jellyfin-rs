@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::Context;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult, QueryFilter, QueryOrder};
 use serde_json::Value as JsonValue;
 
 use crate::{
@@ -58,6 +58,66 @@ impl From<&MediaItem> for VideoSourceRow {
             size_bytes: item.size_bytes,
         }
     }
+}
+
+/// 仅查询分集多版本/子视频源所需的窄列，避免读取 `overview` 等大文本字段。
+#[derive(Clone, FromQueryResult)]
+struct NarrowEpisodeSourceRow {
+    id: String,
+    title: String,
+    path: String,
+    parent_id: String,
+    is_public: i64,
+    container: Option<String>,
+    size_bytes: Option<i64>,
+    runtime_ticks: Option<i64>,
+    season_number: Option<i64>,
+    episode_number: Option<i64>,
+}
+
+impl From<NarrowEpisodeSourceRow> for VideoSourceRow {
+    fn from(item: NarrowEpisodeSourceRow) -> Self {
+        Self {
+            id: item.id,
+            title: item.title,
+            path: item.path,
+            container: item.container.unwrap_or_else(|| "bin".to_string()),
+            runtime_ticks: item.runtime_ticks,
+            size_bytes: item.size_bytes,
+        }
+    }
+}
+
+async fn fetch_narrow_source_rows(
+    db: &sea_orm::DatabaseConnection,
+    parent_ids: &[String],
+    item_type: &str,
+) -> anyhow::Result<Vec<NarrowEpisodeSourceRow>> {
+    if parent_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rows = Vec::new();
+    for chunk in parent_ids.chunks(500) {
+        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT id, title, path, parent_id, is_public, container, size_bytes, runtime_ticks, season_number, episode_number
+             FROM media_items
+             WHERE parent_id IN ({placeholders}) AND item_type = ?"
+        );
+        let mut values: Vec<sea_orm::Value> = chunk.iter().map(|id| id.as_str().into()).collect();
+        values.push(item_type.into());
+        let query_rows = db
+            .query_all_raw(crate::db::helpers::pg_statement(&sql, values))
+            .await
+            .with_context(|| format!("failed to batch find {item_type} sources"))?;
+        for query_row in &query_rows {
+            rows.push(
+                NarrowEpisodeSourceRow::from_query_result(query_row, "")
+                    .context("failed to decode narrow episode source row")?,
+            );
+        }
+    }
+    Ok(rows)
 }
 
 fn stack_info_for_source(row: &VideoSourceRow) -> Option<(String, i64)> {
@@ -699,18 +759,26 @@ pub(crate) async fn batch_episode_version_sources(
         .iter()
         .map(|(parent_id, _, _)| parent_id.clone())
         .collect::<HashSet<_>>();
-    let visible_episode_parents = if include_private {
-        HashSet::new()
-    } else {
-        visible_parent_id_set(db, &parent_ids).await?
-    };
+    let parent_id_list = parent_ids.iter().cloned().collect::<Vec<_>>();
+    let episode_ids = episode_items
+        .iter()
+        .map(|item| item.id.clone())
+        .collect::<Vec<_>>();
 
-    let rows = MediaItems::find()
-        .filter(media_items::Column::ParentId.is_in(parent_ids))
-        .filter(media_items::Column::ItemType.eq("Episode"))
-        .all(db)
-        .await
-        .with_context(|| "failed to batch find episode versions")?;
+    let (visible_episode_parents_res, rows_res, child_rows_res) = tokio::join!(
+        async {
+            if include_private {
+                Ok(HashSet::new())
+            } else {
+                visible_parent_id_set(db, &parent_ids).await
+            }
+        },
+        fetch_narrow_source_rows(db, &parent_id_list, "Episode"),
+        fetch_narrow_source_rows(db, &episode_ids, "Video"),
+    );
+    let visible_episode_parents = visible_episode_parents_res?;
+    let rows = rows_res?;
+    let child_rows = child_rows_res?;
 
     let mut grouped: HashMap<EpisodeVersionKey, Vec<VideoSourceRow>> = HashMap::new();
     for row in rows {
@@ -732,16 +800,6 @@ pub(crate) async fn batch_episode_version_sources(
         }
     }
 
-    let episode_ids = episode_items
-        .iter()
-        .map(|item| item.id.clone())
-        .collect::<Vec<_>>();
-    let child_rows = MediaItems::find()
-        .filter(media_items::Column::ParentId.is_in(episode_ids))
-        .filter(media_items::Column::ItemType.eq("Video"))
-        .all(db)
-        .await
-        .with_context(|| "failed to batch find child episode versions")?;
     let visible_child_parents = if include_private || child_rows.is_empty() {
         HashSet::new()
     } else {

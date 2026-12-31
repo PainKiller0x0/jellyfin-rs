@@ -1,6 +1,8 @@
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+use sea_orm::DatabaseConnection;
 
 use super::session_data::PlaySessionData;
 
@@ -19,6 +21,7 @@ pub struct IntroDetector {
     max_intro_duration_secs: i64,
     max_credits_duration_secs: i64,
     min_opening_plot_duration_secs: i64,
+    db: OnceLock<DatabaseConnection>,
 }
 
 impl IntroDetector {
@@ -34,7 +37,12 @@ impl IntroDetector {
             max_intro_duration_secs,
             max_credits_duration_secs,
             min_opening_plot_duration_secs,
+            db: OnceLock::new(),
         }
+    }
+
+    pub fn attach_db(&self, db: DatabaseConnection) {
+        let _ = self.db.set(db);
     }
 
     /// Called when a playback session starts.
@@ -182,11 +190,30 @@ impl IntroDetector {
         }
         self.last_intro_update.insert(item_id.to_string(), now);
 
-        // Spawn background task to write markers
         let item_id = item_id.to_string();
+        let db = self.db.get().cloned();
         tokio::spawn(async move {
-            // TODO: Call chapters::update_intro_for_season when chapters module is ready
-            tracing::info!("Intro detected for {item_id}: start={intro_start}, end={intro_end}");
+            if let Some(db) = db {
+                if let Err(error) = crate::chapters::persist_detected_intro(
+                    &db,
+                    &item_id,
+                    intro_start,
+                    intro_end,
+                    "behavior",
+                )
+                .await
+                {
+                    tracing::warn!("failed to persist intro markers for {item_id}: {error:#}");
+                } else {
+                    tracing::info!(
+                        "Intro persisted for {item_id}: start={intro_start}, end={intro_end}"
+                    );
+                }
+            } else {
+                tracing::info!(
+                    "Intro detected for {item_id}: start={intro_start}, end={intro_end}"
+                );
+            }
         });
     }
 
@@ -199,11 +226,25 @@ impl IntroDetector {
         }
         self.last_credits_update.insert(item_id.to_string(), now);
 
-        // Spawn background task to write markers
         let item_id = item_id.to_string();
+        let db = self.db.get().cloned();
         tokio::spawn(async move {
-            // TODO: Call chapters::update_credits when chapters module is ready
-            tracing::info!("Credits detected for {item_id}: start={credits_start}");
+            if let Some(db) = db {
+                if let Err(error) = crate::chapters::persist_detected_credits(
+                    &db,
+                    &item_id,
+                    credits_start,
+                    "behavior",
+                )
+                .await
+                {
+                    tracing::warn!("failed to persist credits marker for {item_id}: {error:#}");
+                } else {
+                    tracing::info!("Credits persisted for {item_id}: start={credits_start}");
+                }
+            } else {
+                tracing::info!("Credits detected for {item_id}: start={credits_start}");
+            }
         });
     }
 }
@@ -211,5 +252,104 @@ impl IntroDetector {
 impl Default for IntroDetector {
     fn default() -> Self {
         Self::new(150, 360, 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IntroDetector;
+    use crate::entities::{
+        chapters::{self, Entity as Chapters},
+        media_items::{self, Entity as MediaItems},
+    };
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
+
+    #[tokio::test]
+    async fn detector_persists_intro_and_credits_without_touching_media_files() {
+        let Some(db) = crate::db::test_db().await else {
+            return;
+        };
+        insert_episode(&db, "ep-intro", "season-1").await;
+        Chapters::insert(chapters::ActiveModel {
+            id: Set("ffprobe-1".to_string()),
+            item_id: Set("ep-intro".to_string()),
+            start_position_ticks: Set(0),
+            name: Set("Chapter 1".to_string()),
+            marker_type: Set(None),
+            source: Set("ffprobe".to_string()),
+            image_path: Set(None),
+            image_date_modified: Set(None),
+            created_at: Set(1),
+            updated_at: Set(1),
+        })
+        .exec_without_returning(&db)
+        .await
+        .unwrap();
+
+        let detector = IntroDetector::default();
+        detector.attach_db(db.clone());
+        crate::chapters::persist_detected_intro(&db, "ep-intro", 10, 80, "behavior")
+            .await
+            .unwrap();
+        crate::chapters::persist_detected_credits(&db, "ep-intro", 900, "behavior")
+            .await
+            .unwrap();
+        crate::chapters::persist_detected_intro(&db, "ep-intro", 10, 80, "behavior")
+            .await
+            .unwrap();
+
+        let chapters = Chapters::find()
+            .filter(chapters::Column::ItemId.eq("ep-intro"))
+            .all(&db)
+            .await
+            .unwrap();
+        assert!(chapters.iter().any(|chapter| {
+            chapter.id == "ffprobe-1"
+                && chapter.marker_type.is_none()
+                && chapter.name == "Chapter 1"
+        }));
+        assert_eq!(
+            chapters
+                .iter()
+                .filter(|chapter| chapter.marker_type.as_deref() == Some("IntroStart"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            chapters
+                .iter()
+                .filter(|chapter| chapter.marker_type.as_deref() == Some("IntroEnd"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            chapters
+                .iter()
+                .filter(|chapter| chapter.marker_type.as_deref() == Some("CreditsStart"))
+                .count(),
+            1
+        );
+        let _ = detector;
+    }
+
+    async fn insert_episode(db: &sea_orm::DatabaseConnection, id: &str, parent_id: &str) {
+        MediaItems::insert(media_items::ActiveModel {
+            id: Set(id.to_string()),
+            title: Set(id.to_string()),
+            path: Set(format!("/media/{id}.strm")),
+            library_id: Set(String::new()),
+            parent_id: Set(parent_id.to_string()),
+            item_type: Set("Episode".to_string()),
+            is_folder: Set(0),
+            is_public: Set(1),
+            runtime_ticks: Set(Some(1_200)),
+            modified_at: Set(1),
+            created_at: Set(1),
+            updated_at: Set(1),
+            ..Default::default()
+        })
+        .exec_without_returning(db)
+        .await
+        .unwrap();
     }
 }

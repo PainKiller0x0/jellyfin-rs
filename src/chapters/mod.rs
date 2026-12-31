@@ -404,6 +404,7 @@ async fn persist_chapter_images(
             size_bytes: Set(size_bytes),
             created_at: Set(now),
             updated_at: Set(now),
+            source: Set(Some("chapter".to_string())),
         })
         .on_conflict(
             OnConflict::column(image_assets::Column::Id)
@@ -412,6 +413,7 @@ async fn persist_chapter_images(
                     image_assets::Column::Etag,
                     image_assets::Column::SizeBytes,
                     image_assets::Column::UpdatedAt,
+                    image_assets::Column::Source,
                 ])
                 .to_owned(),
         )
@@ -686,8 +688,123 @@ pub async fn get_intro_markers(
     }
 }
 
+/// Persist detected intro markers for an item. Episode markers also propagate
+/// to season siblings that do not already have intro markers. This only writes
+/// chapter rows and never opens or downloads `.strm` targets.
+pub async fn persist_detected_intro(
+    db: &DatabaseConnection,
+    item_id: &str,
+    intro_start: i64,
+    intro_end: i64,
+    source: &str,
+) -> anyhow::Result<()> {
+    if intro_start >= intro_end {
+        return Ok(());
+    }
+    let item = MediaItems::find_by_id(item_id).one(db).await?;
+    if item
+        .as_ref()
+        .is_some_and(|item| item.item_type == "Episode")
+    {
+        return update_intro_for_season(db, item_id, intro_start, intro_end, source).await;
+    }
+    replace_intro_markers(db, item_id, intro_start, intro_end, source).await
+}
+
+/// Persist a detected credits/outro marker without opening media files.
+pub async fn persist_detected_credits(
+    db: &DatabaseConnection,
+    item_id: &str,
+    credits_start: i64,
+    source: &str,
+) -> anyhow::Result<()> {
+    let item = MediaItems::find_by_id(item_id).one(db).await?;
+    if item
+        .as_ref()
+        .is_some_and(|item| item.item_type == "Episode")
+    {
+        return update_credits_for_season(db, item_id, credits_start, source).await;
+    }
+    replace_credits_marker(db, item_id, credits_start, source).await
+}
+
+async fn replace_intro_markers(
+    db: &DatabaseConnection,
+    item_id: &str,
+    intro_start: i64,
+    intro_end: i64,
+    source: &str,
+) -> anyhow::Result<()> {
+    Chapters::delete_many()
+        .filter(chapters::Column::ItemId.eq(item_id))
+        .filter(chapters::Column::MarkerType.is_in(["IntroStart", "IntroEnd"]))
+        .exec(db)
+        .await?;
+    let now = now_unix();
+    Chapters::insert_many([
+        chapter_active_model(
+            stable_item_id(std::path::Path::new(&format!(
+                "{item_id}:IntroStart:{intro_start}"
+            ))),
+            item_id.to_string(),
+            intro_start,
+            "IntroStart".to_string(),
+            Some("IntroStart".to_string()),
+            source.to_string(),
+            None,
+            None,
+            now,
+        ),
+        chapter_active_model(
+            stable_item_id(std::path::Path::new(&format!(
+                "{item_id}:IntroEnd:{intro_end}"
+            ))),
+            item_id.to_string(),
+            intro_end,
+            "IntroEnd".to_string(),
+            Some("IntroEnd".to_string()),
+            source.to_string(),
+            None,
+            None,
+            now,
+        ),
+    ])
+    .exec_without_returning(db)
+    .await?;
+    Ok(())
+}
+
+async fn replace_credits_marker(
+    db: &DatabaseConnection,
+    item_id: &str,
+    credits_start: i64,
+    source: &str,
+) -> anyhow::Result<()> {
+    Chapters::delete_many()
+        .filter(chapters::Column::ItemId.eq(item_id))
+        .filter(chapters::Column::MarkerType.eq("CreditsStart"))
+        .exec(db)
+        .await?;
+    let now = now_unix();
+    Chapters::insert(chapter_active_model(
+        stable_item_id(std::path::Path::new(&format!(
+            "{item_id}:CreditsStart:{credits_start}"
+        ))),
+        item_id.to_string(),
+        credits_start,
+        "CreditsStart".to_string(),
+        Some("CreditsStart".to_string()),
+        source.to_string(),
+        None,
+        None,
+        now,
+    ))
+    .exec_without_returning(db)
+    .await?;
+    Ok(())
+}
+
 /// Update intro markers for an episode and propagate to siblings in the same season.
-#[allow(dead_code)]
 pub async fn update_intro_for_season(
     db: &DatabaseConnection,
     episode_id: &str,
@@ -776,7 +893,6 @@ pub async fn update_intro_for_season(
 }
 
 /// Update credits marker for an episode and propagate to siblings in the same season.
-#[allow(dead_code)]
 pub async fn update_credits_for_season(
     db: &DatabaseConnection,
     episode_id: &str,

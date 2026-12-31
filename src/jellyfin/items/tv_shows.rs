@@ -365,8 +365,7 @@ pub(crate) async fn flat_season_episodes_for_id(
     else {
         return Ok(None);
     };
-    let episodes =
-        child_episodes_for_season_number(db, user_id, &series_id, season_number).await?;
+    let episodes = child_episodes_for_season_number(db, user_id, &series_id, season_number).await?;
     if episodes.is_empty() {
         return Ok(None);
     }

@@ -784,6 +784,9 @@ async fn download_and_save_douban_image(
         size_bytes: Set(Some(i64::try_from(bytes.len()).unwrap_or(i64::MAX))),
         created_at: Set(now),
         updated_at: Set(now),
+        source: Set(Some(
+            crate::library::images::IMAGE_SOURCE_DOUBAN.to_string(),
+        )),
     })
     .on_conflict(
         OnConflict::columns([
@@ -796,6 +799,7 @@ async fn download_and_save_douban_image(
             image_assets::Column::Etag,
             image_assets::Column::SizeBytes,
             image_assets::Column::UpdatedAt,
+            image_assets::Column::Source,
         ])
         .to_owned(),
     )

@@ -9,6 +9,7 @@ pub mod images;
 mod item_queries;
 pub mod items;
 pub mod library;
+pub mod moonfin;
 pub mod persons;
 pub mod playback;
 pub mod providers;

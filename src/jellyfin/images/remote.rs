@@ -17,7 +17,6 @@ use crate::{
     entities::media_items::Entity as MediaItems,
     jellyfin::common::{internal_error, ok_response, wants_json_response},
     jellyfin::providers,
-    library::images::upsert_image_asset,
 };
 
 pub async fn remote_images_providers(State(state): State<Arc<AppState>>) -> Response {
@@ -303,13 +302,14 @@ pub(super) async fn download_and_cache_image(
     tokio::fs::write(&path, &bytes)
         .await
         .with_context(|| format!("failed to write remote image file: {}", path.display()))?;
-    upsert_image_asset(
+    crate::library::images::upsert_image_asset_with_source(
         &state.db,
         item_id,
         image_type,
         0,
         path.to_string_lossy().as_ref(),
         i64::try_from(bytes.len()).ok(),
+        crate::library::images::IMAGE_SOURCE_REMOTE,
     )
     .await
 }

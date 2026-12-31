@@ -1631,6 +1631,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn media_segments_return_persisted_intro_and_outro_markers() {
+        let Some(db) = crate::db::test_db().await else {
+            return;
+        };
+        insert_media_item(
+            &db,
+            "season-persist",
+            "Season",
+            "D:/season-persist",
+            "",
+            "",
+            "Season",
+            1,
+            1,
+            None,
+        )
+        .await;
+        insert_media_item(
+            &db,
+            "ep-persist",
+            "Episode",
+            "D:/ep-persist.strm",
+            "",
+            "season-persist",
+            "Episode",
+            0,
+            1,
+            Some(1_000),
+        )
+        .await;
+        insert_chapter(&db, "keep-chapter", "ep-persist", 0, "Chapter 1", "").await;
+        crate::chapters::persist_detected_intro(&db, "ep-persist", 50, 120, "behavior")
+            .await
+            .unwrap();
+        crate::chapters::persist_detected_credits(&db, "ep-persist", 800, "behavior")
+            .await
+            .unwrap();
+
+        let value = media_segments_value(&db, "ep-persist", &HashMap::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(value["TotalRecordCount"], 2);
+        assert_eq!(value["Items"][0]["Type"], "Intro");
+        assert_eq!(value["Items"][0]["StartTicks"], 50);
+        assert_eq!(value["Items"][0]["EndTicks"], 120);
+        assert_eq!(value["Items"][1]["Type"], "Outro");
+        assert_eq!(value["Items"][1]["StartTicks"], 800);
+        assert_eq!(value["Items"][1]["EndTicks"], 1_000);
+
+        let chapters = crate::chapters::get_chapters(&db, "ep-persist")
+            .await
+            .unwrap();
+        assert!(chapters.iter().any(|chapter| chapter.name == "Chapter 1"));
+    }
+
+    #[tokio::test]
     async fn remote_subtitle_search_requires_public_item() {
         let Some(db) = crate::db::test_db().await else {
             return;

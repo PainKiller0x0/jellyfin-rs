@@ -967,6 +967,7 @@ async fn preserve_series_metadata<C: ConnectionTrait>(
             size_bytes: Set(image.size_bytes),
             created_at: Set(image.created_at),
             updated_at: Set(now_unix()),
+            source: Set(image.source),
         })
         .on_conflict(
             OnConflict::columns([

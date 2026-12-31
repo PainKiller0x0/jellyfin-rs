@@ -1606,9 +1606,7 @@ impl AuthTokenCache {
     fn get(&self, token_hash: &str, now: i64) -> Option<String> {
         let cached = self.entries.get(token_hash)?.clone();
         let ttl_valid = now - cached.cached_at < AUTH_CACHE_TTL_SECS;
-        let token_valid = cached
-            .expires_at
-            .is_none_or(|expires_at| expires_at > now);
+        let token_valid = cached.expires_at.is_none_or(|expires_at| expires_at > now);
         if ttl_valid && token_valid {
             Some(cached.user_id)
         } else {

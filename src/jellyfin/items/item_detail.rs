@@ -2456,6 +2456,7 @@ mod tests {
             size_bytes: Set(Some(1)),
             created_at: Set(1),
             updated_at: Set(1),
+            source: Set(None),
         })
         .exec_without_returning(db)
         .await

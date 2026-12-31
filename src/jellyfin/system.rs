@@ -1943,12 +1943,6 @@ async fn queue_tmdb_episode_metadata_task(
                     "TMDb API key is not configured; episode metadata refresh skipped".to_string(),
                 );
             };
-            let config = crate::library::tmdb_metadata::load_tmdb_llm_config(&db).await;
-            if !config.configured() {
-                return Ok(
-                    "TMDb LLM is not configured; episode metadata refresh skipped".to_string(),
-                );
-            }
             let client = state.tmdb_http_client().await;
             let tmdb_base_url = state.tmdb_proxy_url.read().await.clone();
             let count = crate::library::tmdb_metadata::refresh_existing_episode_tmdb_with_llm(
@@ -2287,7 +2281,7 @@ async fn tmdb_episode_metadata_triggers(db: &DatabaseConnection) -> JsonValue {
     .unwrap_or_else(|| {
         json!([{
             "Type": "DailyTrigger",
-            "TimeOfDayTicks": (4 * 60 * 60 + 10 * 60) * 10_000_000_i64,
+            "TimeOfDayTicks": default_tmdb_episode_metadata_time_of_day_ticks(),
             "MaxRuntimeTicks": 4 * 60 * 60 * 10_000_000_i64,
         }])
     })
@@ -2459,6 +2453,29 @@ fn ticks_to_duration(ticks: i64) -> Option<Duration> {
 
 fn default_scan_library_triggers() -> JsonValue {
     json!([{ "Type": "StartupTrigger" }])
+}
+
+/// Default daily TMDb episode refresh at 04:30 Asia/Shanghai (before 05:00).
+/// Saved task triggers still override this value.
+fn default_tmdb_episode_metadata_time_of_day_ticks() -> i64 {
+    shanghai_time_of_day_ticks(4, 30)
+}
+
+fn shanghai_time_of_day_ticks(hour: u32, minute: u32) -> i64 {
+    use chrono::{TimeZone, Timelike};
+
+    let shanghai = chrono::FixedOffset::east_opt(8 * 3600).expect("UTC+8 offset");
+    let shanghai_now = chrono::Utc::now().with_timezone(&shanghai);
+    let target = shanghai_now
+        .date_naive()
+        .and_hms_opt(hour, minute, 0)
+        .unwrap_or_else(|| shanghai_now.naive_local());
+    let local = shanghai
+        .from_local_datetime(&target)
+        .single()
+        .map(|datetime| datetime.with_timezone(&chrono::Local).time())
+        .unwrap_or_else(|| target.time());
+    i64::from(local.num_seconds_from_midnight()) * TICKS_PER_SECOND
 }
 
 fn normalize_scheduled_task_triggers(
@@ -5781,11 +5798,11 @@ mod tests {
         TmdbApiKeyRequest, TmdbProxyUrlRequest, activity_log_entry_json, activity_log_query,
         camera_upload_history_value, chapter_images_task_for_state, client_log_document,
         client_log_file_name, default_branding_options, default_plugin_repositories,
-        default_scan_library_triggers, device_info, device_options_result, empty_query_result,
-        fallback_font_entries, fallback_font_mime_type, fallback_font_path,
-        game_system_display_name, image_by_name_info, is_known_scheduled_task,
-        is_safe_fallback_font_name, is_safe_log_name, items_access_value, last_task_result,
-        live_tv_channel_mapping_options, live_tv_channel_mapping_options_value,
+        default_scan_library_triggers, default_tmdb_episode_metadata_time_of_day_ticks,
+        device_info, device_options_result, empty_query_result, fallback_font_entries,
+        fallback_font_mime_type, fallback_font_path, game_system_display_name, image_by_name_info,
+        is_known_scheduled_task, is_safe_fallback_font_name, is_safe_log_name, items_access_value,
+        last_task_result, live_tv_channel_mapping_options, live_tv_channel_mapping_options_value,
         live_tv_default_listing_provider, live_tv_default_listing_provider_value,
         live_tv_default_tuner_host, live_tv_default_tuner_host_value, live_tv_guide_info,
         live_tv_info, live_tv_recording_folders, live_tv_timer_defaults,
@@ -6479,8 +6496,11 @@ mod tests {
         assert_eq!(tmdb_task["Triggers"][0]["Type"], "DailyTrigger");
         assert_eq!(
             tmdb_task["Triggers"][0]["TimeOfDayTicks"],
-            (4 * 60 * 60 + 10 * 60) * 10_000_000_i64
+            default_tmdb_episode_metadata_time_of_day_ticks()
         );
+        let shanghai_ticks = default_tmdb_episode_metadata_time_of_day_ticks();
+        assert!(shanghai_ticks >= 0);
+        assert!(shanghai_ticks < 24 * 60 * 60 * 10_000_000_i64);
     }
 
     #[test]

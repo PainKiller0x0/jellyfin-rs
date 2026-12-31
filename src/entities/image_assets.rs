@@ -15,6 +15,7 @@ pub struct Model {
     pub size_bytes: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+    pub source: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -8,8 +8,8 @@ use axum::{
 use crate::{
     app::state::AppState,
     jellyfin::{
-        auth, backup, collect, common, dlna, filters, images, items, library, persons, playback,
-        sessions, system,
+        auth, backup, collect, common, dlna, filters, images, items, library, moonfin, persons,
+        playback, sessions, system,
     },
     playback::streaming::{
         stream_audio, stream_audio_container, stream_audio_container_head, stream_audio_head,
@@ -34,6 +34,22 @@ pub use playback::subtitle_stream_path;
 
 pub fn api_routes() -> Router<Arc<AppState>> {
     Router::new()
+        .route("/Moonfin/Ping", get(moonfin::ping))
+        .route("/Moonfin/Games/Libraries", get(moonfin::games_libraries))
+        .route(
+            "/Moonfin/Pin",
+            get(moonfin::pin_status)
+                .put(moonfin::pin_write)
+                .delete(moonfin::pin_write),
+        )
+        .route("/Moonfin/PosterBadges/Items", get(moonfin::poster_badges_items))
+        .route("/Moonfin/AnimeMarkers/Items", get(moonfin::anime_markers_items))
+        .route(
+            "/Moonfin/AnimeMarkers/Series",
+            get(moonfin::anime_markers_series),
+        )
+        .route("/Moonfin/Tmdb/NextEpisode", get(moonfin::tmdb_next_episode))
+        .route("/Moonfin/WatchParty/Config", get(moonfin::watch_party_config))
         .route("/GetUtcTime", get(system::utc_time))
         .route("/System/Info", get(system::system_info))
         .route("/system/info", get(system::system_info))
@@ -1686,6 +1702,8 @@ mod tests {
         assert!(routes.contains("/items/{item_id}/similar"));
         assert!(routes.contains("/movies/recommendations"));
         assert!(routes.contains("/shows/nextup"));
+        assert!(routes.contains("/Moonfin/Ping"));
+        assert!(routes.contains("/Moonfin/WatchParty/Config"));
         assert!(routes.contains("/search/hints"));
         assert!(routes.contains("/items/counts"));
         assert!(routes.contains("/sessions/logout"));

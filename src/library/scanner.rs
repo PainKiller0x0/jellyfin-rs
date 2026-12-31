@@ -37,10 +37,7 @@ use crate::{
             iso_type_for_path, parent_id_for_path, parent_id_for_scanned_file,
             should_skip_disc_structure_entry, tv_folder_type, video_extra_type,
         },
-        images::{
-            extract_embedded_audio_image, upsert_image_asset, upsert_nfo_images,
-            upsert_sidecar_images,
-        },
+        images::{extract_embedded_audio_image, upsert_nfo_images, upsert_sidecar_images},
         metadata::{ParsedMetadata, ParsedPerson, parse_sidecar_metadata_for_item},
         naming::parse_media_name,
         path_utils,
@@ -1783,13 +1780,14 @@ async fn run_local_refresh_job(
             .await
             .ok()
             .and_then(|metadata| i64::try_from(metadata.len()).ok());
-        upsert_image_asset(
+        crate::library::images::upsert_image_asset_with_source(
             db,
             &job.item.id,
             "Primary",
             0,
             job.source_path.to_string_lossy().as_ref(),
             size_bytes,
+            crate::library::images::IMAGE_SOURCE_LOCAL,
         )
         .await?;
     }

@@ -83,6 +83,7 @@ async fn async_main() -> anyhow::Result<()> {
         sa_config.max_credits_duration_secs,
         sa_config.min_opening_plot_duration_secs,
     ));
+    intro_detector.attach_db(db.clone());
     let queue_manager = Arc::new(queue::QueueManager::new(
         sa_config.max_concurrent_count,
         sa_config.tier2_max_concurrent_count,

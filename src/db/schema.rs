@@ -131,7 +131,7 @@ pub fn migrations() -> Vec<Migration> {
             "failed to migrate provider_ids",
         ),
         (
-            r#"CREATE TABLE IF NOT EXISTS image_assets (id TEXT PRIMARY KEY, item_id TEXT NOT NULL, image_type TEXT NOT NULL, image_index BIGINT NOT NULL DEFAULT 0, path TEXT, etag TEXT, width BIGINT, height BIGINT, size_bytes BIGINT, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL, FOREIGN KEY(item_id) REFERENCES media_items(id) ON DELETE CASCADE, UNIQUE(item_id, image_type, image_index))"#,
+            r#"CREATE TABLE IF NOT EXISTS image_assets (id TEXT PRIMARY KEY, item_id TEXT NOT NULL, image_type TEXT NOT NULL, image_index BIGINT NOT NULL DEFAULT 0, path TEXT, etag TEXT, width BIGINT, height BIGINT, size_bytes BIGINT, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL, source TEXT, FOREIGN KEY(item_id) REFERENCES media_items(id) ON DELETE CASCADE, UNIQUE(item_id, image_type, image_index))"#,
             "failed to migrate image_assets",
         ),
         (
@@ -487,6 +487,10 @@ pub fn optional_migrations() -> Vec<Migration> {
             // Drop FK so image_assets can reference people IDs too
             "ALTER TABLE image_assets DROP CONSTRAINT IF EXISTS image_assets_item_id_fkey",
             "drop image_assets FK to allow person images",
+        ),
+        (
+            "ALTER TABLE image_assets ADD COLUMN source TEXT",
+            "add image_assets.source",
         ),
         (
             // Drop FK on user_data.item_id to allow favoriting people (not just media_items)

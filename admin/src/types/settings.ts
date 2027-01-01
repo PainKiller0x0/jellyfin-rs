@@ -19,6 +19,8 @@ export type TmdbLlmConfiguration = {
   ApiKeyHint?: string | null;
   BaseUrl: string;
   Model: string;
+  HasProxy?: boolean;
+  Proxy?: string | null;
   AuditCompleted: boolean;
   AuditStatus: 'idle' | 'running' | 'completed' | 'failed' | string;
 };

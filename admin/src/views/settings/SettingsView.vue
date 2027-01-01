@@ -40,6 +40,7 @@ const tmdbLlmEnabled = ref(false);
 const tmdbLlmApiKey = ref('');
 const tmdbLlmBaseUrl = ref('');
 const tmdbLlmModel = ref('');
+const tmdbLlmProxy = ref('');
 const doubanCookie = ref('');
 const doubanProviderEnabled = ref(true);
 const bangumiProviderEnabled = ref(true);
@@ -135,6 +136,7 @@ async function loadSettings() {
     tmdbLlmEnabled.value = tmdbLlm.Enabled;
     tmdbLlmBaseUrl.value = tmdbLlm.BaseUrl;
     tmdbLlmModel.value = tmdbLlm.Model;
+    tmdbLlmProxy.value = tmdbLlm.Proxy ?? '';
     doubanConfig.value = douban;
     doubanProviderEnabled.value = douban.ProviderEnabled ?? Boolean(douban.Enabled);
     bangumiConfig.value = bangumi;
@@ -159,7 +161,8 @@ async function saveTmdbLlm() {
       enabled: tmdbLlmEnabled.value,
       apiKey: tmdbLlmApiKey.value.trim() || null,
       baseUrl: tmdbLlmBaseUrl.value.trim(),
-      model: tmdbLlmModel.value.trim()
+      model: tmdbLlmModel.value.trim(),
+      proxy: tmdbLlmProxy.value.trim()
     });
     tmdbLlmApiKey.value = '';
     ElMessage.success('LLM 刮削配置已保存');
@@ -641,6 +644,12 @@ onMounted(loadSettings);
               placeholder="API Key（留空则保留当前密钥）"
               show-password
               type="password"
+            />
+            <ElInput
+              v-model.trim="tmdbLlmProxy"
+              class="settings-page__stacked-input"
+              maxlength="2048"
+              placeholder="可选代理，例如 socks5h://127.0.0.1:18082"
             />
             <div class="settings-page__source-note">
               <span v-if="tmdbLlmConfig?.HasApiKey">当前密钥：{{ tmdbLlmConfig.ApiKeyHint }}</span>

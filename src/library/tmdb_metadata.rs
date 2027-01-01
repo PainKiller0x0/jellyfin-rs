@@ -506,11 +506,12 @@ async fn download_season_images(
                         return None;
                     };
                     let has_primary = row.get_i64("has_primary").unwrap_or(0) != 0;
-                    let metadata_language = row
-                        .get_opt_str("preferred_metadata_language")
-                        .ok()
-                        .flatten()
-                        .unwrap_or(default_metadata_language);
+                    let metadata_language = usable_stored_metadata_language(
+                        row.get_opt_str("preferred_metadata_language")
+                            .ok()
+                            .flatten(),
+                    )
+                    .unwrap_or(default_metadata_language);
                     let sn = stored_season_number
                         .or_else(|| parse_season_number(&title))
                         .unwrap_or(0);
@@ -1022,11 +1023,14 @@ pub async fn fetch_and_apply_season_tmdb_metadata(
     };
 
     let has_primary = row.get_i64("has_primary").unwrap_or(0) != 0;
-    let metadata_language = match row
-        .get_opt_str("preferred_metadata_language")
-        .ok()
-        .flatten()
-    {
+    if let Err(error) = repair_stream_derived_metadata_language(db, item_id).await {
+        tracing::warn!("failed to repair metadata language for {item_id}: {error:#}");
+    }
+    let metadata_language = match usable_stored_metadata_language(
+        row.get_opt_str("preferred_metadata_language")
+            .ok()
+            .flatten(),
+    ) {
         Some(language) => language,
         None => preferred_metadata_language_for_item(db, item_id).await,
     };
@@ -1140,11 +1144,11 @@ async fn apply_season_tmdb_response(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         {
-            let metadata_language = preferred_metadata_language_for_item(db, season_id).await;
-            let localized = localize_tmdb_overview(db, client, overview, &metadata_language).await;
+            let overview_language = overview_language_for_item(db, season_id).await;
+            let localized = localize_tmdb_overview(db, client, overview, &overview_language).await;
             if !preserve_existing_metadata
                 || item.overview.is_none()
-                || overview_needs_chinese_backfill(item.overview.as_deref(), &metadata_language)
+                || overview_needs_chinese_backfill(item.overview.as_deref(), &overview_language)
             {
                 active.overview = Set(Some(localized));
             }
@@ -1275,11 +1279,14 @@ pub async fn fetch_and_apply_episode_tmdb_metadata(
     let series_title = row.get_str("series_title").unwrap_or_default();
     let series_year = row.get_opt_i64("series_year").ok().flatten();
     let series_display_order = row.get_opt_str("series_display_order").ok().flatten();
-    let metadata_language = match row
-        .get_opt_str("preferred_metadata_language")
-        .ok()
-        .flatten()
-    {
+    if let Err(error) = repair_stream_derived_metadata_language(db, item_id).await {
+        tracing::warn!("failed to repair metadata language for {item_id}: {error:#}");
+    }
+    let metadata_language = match usable_stored_metadata_language(
+        row.get_opt_str("preferred_metadata_language")
+            .ok()
+            .flatten(),
+    ) {
         Some(language) => language,
         None => preferred_metadata_language_for_item(db, item_id).await,
     };
@@ -1742,12 +1749,11 @@ async fn apply_episode_tmdb_response(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         {
-            let metadata_language =
-                preferred_metadata_language_for_item(db, &target.episode_id).await;
-            let localized = localize_tmdb_overview(db, client, overview, &metadata_language).await;
+            let overview_language = overview_language_for_item(db, &target.episode_id).await;
+            let localized = localize_tmdb_overview(db, client, overview, &overview_language).await;
             if !preserve_existing_metadata
                 || item.overview.is_none()
-                || overview_needs_chinese_backfill(item.overview.as_deref(), &metadata_language)
+                || overview_needs_chinese_backfill(item.overview.as_deref(), &overview_language)
             {
                 active.overview = Set(Some(localized));
             }
@@ -1869,6 +1875,10 @@ pub async fn batch_fetch_episode_tmdb(
 
     tracing::info!("Starting episode TMDb batch fetch...");
 
+    if let Err(error) = repair_stream_derived_metadata_languages(db).await {
+        tracing::warn!("failed to repair stream-derived metadata languages: {error:#}");
+    }
+
     let library_options = load_tmdb_library_provider_options(db).await?;
 
     normalize_episode_years_from_premiere_dates(db).await;
@@ -1977,11 +1987,12 @@ pub async fn batch_fetch_episode_tmdb(
         let series_title: String = row.get_str("series_title").unwrap_or_default();
         let series_year = row.get_opt_i64("series_year").ok().flatten();
         let series_display_order = row.get_opt_str("series_display_order").ok().flatten();
-        let metadata_language = row
-            .get_opt_str("preferred_metadata_language")
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| default_metadata_language.clone());
+        let metadata_language = usable_stored_metadata_language(
+            row.get_opt_str("preferred_metadata_language")
+                .ok()
+                .flatten(),
+        )
+        .unwrap_or_else(|| default_metadata_language.clone());
         let Ok(tmdb_id) = row.get_str("tmdb_id") else {
             continue;
         };
@@ -2152,6 +2163,10 @@ pub async fn refresh_existing_episode_tmdb_with_llm(
         tracing::info!("LLM episode metadata refresh already running; skipping overlap");
         return Ok(0);
     };
+
+    if let Err(error) = repair_stream_derived_metadata_languages(db).await {
+        tracing::warn!("failed to repair stream-derived metadata languages: {error:#}");
+    }
 
     let library_options = load_tmdb_library_provider_options(db).await?;
     let rows = if llm_config.configured() {
@@ -2648,7 +2663,36 @@ pub async fn lookup_stored_tmdb_id(
     crate::db::provider_ids::get(db, item_id, "Tmdb").await
 }
 
+fn usable_stored_metadata_language(language: Option<String>) -> Option<String> {
+    language.and_then(|value| {
+        let trimmed = value.trim();
+        if trimmed.is_empty()
+            || crate::library::metadata::language_looks_like_iso639_2_stream_code(trimmed)
+        {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
+async fn library_preferred_metadata_language(db: &DatabaseConnection) -> String {
+    crate::db::settings::get_non_empty_or_default(db, "PreferredMetadataLanguage", "zh-CN").await
+}
+
+async fn overview_language_for_item(db: &DatabaseConnection, item_id: &str) -> String {
+    let library_language = library_preferred_metadata_language(db).await;
+    if language_prefers_chinese(&library_language) {
+        library_language
+    } else {
+        preferred_metadata_language_for_item(db, item_id).await
+    }
+}
+
 async fn preferred_metadata_language_for_item(db: &DatabaseConnection, item_id: &str) -> String {
+    if let Err(error) = repair_stream_derived_metadata_language_chain(db, item_id).await {
+        tracing::debug!("failed to repair metadata language for {item_id}: {error:#}");
+    }
     let item_language = db
         .query_one_raw(crate::db::helpers::pg_statement(
             r#"SELECT COALESCE(
@@ -2666,15 +2710,97 @@ async fn preferred_metadata_language_for_item(db: &DatabaseConnection, item_id: 
         .ok()
         .flatten()
         .and_then(|row| row.get_opt_str("language").ok().flatten())
-        .filter(|language| !language.trim().is_empty());
+        .and_then(|language| usable_stored_metadata_language(Some(language)));
 
     match item_language {
         Some(language) => language,
-        None => {
-            crate::db::settings::get_non_empty_or_default(db, "PreferredMetadataLanguage", "zh-CN")
-                .await
+        None => library_preferred_metadata_language(db).await,
+    }
+}
+
+pub(crate) async fn repair_stream_derived_metadata_languages(
+    db: &DatabaseConnection,
+) -> anyhow::Result<usize> {
+    let rows = db
+        .query_all_raw(crate::db::helpers::pg_statement(
+            r#"SELECT id
+               FROM media_items
+               WHERE preferred_metadata_language IS NOT NULL
+                 AND btrim(preferred_metadata_language) <> ''"#,
+            vec![],
+        ))
+        .await?;
+    let mut repaired = 0usize;
+    for row in rows {
+        let Ok(item_id) = row.get_str("id") else {
+            continue;
+        };
+        if repair_stream_derived_metadata_language(db, &item_id).await? {
+            repaired += 1;
         }
     }
+    if repaired > 0 {
+        tracing::info!("cleared {repaired} stream-derived metadata language value(s)");
+    }
+    Ok(repaired)
+}
+
+pub(crate) async fn repair_stream_derived_metadata_language(
+    db: &DatabaseConnection,
+    item_id: &str,
+) -> anyhow::Result<bool> {
+    let Some(item) = MediaItems::find_by_id(item_id.to_string()).one(db).await? else {
+        return Ok(false);
+    };
+    let Some(stored) = item
+        .preferred_metadata_language
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(false);
+    };
+    if !crate::library::metadata::language_looks_like_stream_code(stored) {
+        return Ok(false);
+    }
+
+    let parsed = crate::library::metadata::parse_sidecar_metadata_for_item(
+        Path::new(&item.path),
+        &item.item_type,
+    )
+    .await;
+    if parsed
+        .preferred_metadata_language
+        .as_deref()
+        .is_some_and(|language| language.eq_ignore_ascii_case(stored))
+    {
+        return Ok(false);
+    }
+
+    let mut active: media_items::ActiveModel = item.into();
+    active.preferred_metadata_language = Set(None);
+    active.updated_at = Set(now_unix());
+    active.update(db).await?;
+    Ok(true)
+}
+
+async fn repair_stream_derived_metadata_language_chain(
+    db: &DatabaseConnection,
+    item_id: &str,
+) -> anyhow::Result<()> {
+    let mut current_id = Some(item_id.to_string());
+    for _ in 0..3 {
+        let Some(id) = current_id.take() else {
+            break;
+        };
+        repair_stream_derived_metadata_language(db, &id).await?;
+        current_id = MediaItems::find_by_id(id)
+            .one(db)
+            .await?
+            .map(|item| item.parent_id)
+            .filter(|parent_id| !parent_id.trim().is_empty());
+    }
+    Ok(())
 }
 
 async fn preferred_metadata_country_code_for_item(
@@ -3924,6 +4050,9 @@ pub async fn fetch_and_apply_tmdb_metadata(
     let preserve_existing_metadata = policy.preserves_metadata();
     let is_tv = item_type == "Series" || item_type == "Season" || item_type == "Episode";
     let llm_config = load_tmdb_llm_config(db).await;
+    if let Err(error) = repair_stream_derived_metadata_language(db, item_id).await {
+        tracing::warn!("failed to repair metadata language for {item_id}: {error:#}");
+    }
     let metadata_language = preferred_metadata_language_for_item(db, item_id).await;
     let metadata_country_code = preferred_metadata_country_code_for_item(db, item_id).await;
 
@@ -4060,7 +4189,8 @@ pub async fn fetch_and_apply_tmdb_metadata(
         .map(|value| normalize_tmdb_overview(value, is_tv))
     {
         Some(overview) => {
-            Some(localize_tmdb_overview(db, client, &overview, &metadata_language).await)
+            let overview_language = overview_language_for_item(db, item_id).await;
+            Some(localize_tmdb_overview(db, client, &overview, &overview_language).await)
         }
         None => None,
     };
@@ -4215,10 +4345,11 @@ pub async fn fetch_and_apply_tmdb_metadata(
         }
         if !metadata_field_locked(&item, "Overview") {
             if preserve_existing_metadata {
+                let overview_language = overview_language_for_item(db, item_id).await;
                 if (item.overview.is_none()
                     || overview_needs_chinese_backfill(
                         item.overview.as_deref(),
-                        &metadata_language,
+                        &overview_language,
                     ))
                     && overview.is_some()
                 {
@@ -5205,8 +5336,9 @@ mod tests {
         TMDB_LLM_API_KEY_KEY, TMDB_LLM_BASE_URL_KEY, TMDB_LLM_ENABLED_KEY, TMDB_LLM_MODEL_KEY,
         TmdbEpisodeGroup, TmdbEpisodeGroupCollection, TmdbEpisodeGroupEpisode, TmdbFindResponse,
         TmdbImageEntry, TmdbImagesResponse, TmdbLibraryProviderOptions, TmdbLlmConfig,
-        TmdbPersonResponse, apply_tmdb_person_response, clean_provider_tags, clean_title_with_year,
-        episode_remote_trailers, episode_title_candidate, extract_tmdb_id,
+        TmdbPersonResponse, apply_tmdb_person_response, batch_fetch_episode_tmdb,
+        clean_provider_tags, clean_title_with_year, episode_remote_trailers,
+        episode_title_candidate, extract_tmdb_id, fetch_and_apply_episode_tmdb_metadata,
         is_replaceable_episode_title, is_tmdb_image_asset,
         item_ids_needing_chinese_overview_refresh, language_prefers_chinese,
         llm_translate_overview_to_zh, load_tmdb_llm_config, local_episode_title_from_path,
@@ -5214,6 +5346,7 @@ mod tests {
         metadata_field_locked_storage, normalize_tmdb_overview, overview_contains_chinese,
         overview_needs_chinese_backfill, parse_lookup_title_year, parse_season_number,
         parse_translated_overview, record_tmdb_episode_fetch, redact_tmdb_api_key,
+        repair_stream_derived_metadata_language, repair_stream_derived_metadata_languages,
         resolve_tmdb_episode_group_mapping, should_skip_name_based_tmdb_lookup,
         tmdb_candidate_score, tmdb_credit_people, tmdb_episode_group_name_matches,
         tmdb_episode_group_type, tmdb_episode_response_for_target, tmdb_find_result_id,
@@ -5221,14 +5354,24 @@ mod tests {
     };
     use crate::{
         entities::{
+            media_items::{self, Entity as MediaItems},
             media_people::{self, Entity as MediaPeople},
+            media_streams::{self, Entity as MediaStreams},
             people::{self, Entity as People},
             provider_ids::{self, Entity as ProviderIds},
         },
-        library::storage::{ScannedMediaItem, upsert_media_item},
+        library::{
+            metadata::parse_sidecar_metadata_for_item,
+            storage::{ScannedMediaItem, upsert_media_item},
+        },
     };
     use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, Set};
-    use std::{collections::HashMap, path::Path};
+    use std::{
+        collections::HashMap,
+        fs,
+        path::{Path, PathBuf},
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     #[test]
     fn tmdb_error_redaction_hides_api_key_query_values() {
@@ -6180,6 +6323,491 @@ mod tests {
                 };
                 let mut buf = vec![0_u8; 4096];
                 let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn initial_scan_nfo_stream_languages_still_get_chinese_episode_overviews() {
+        let Some(db) = crate::db::test_db().await else {
+            return;
+        };
+        crate::db::settings::set(&db, "PreferredMetadataLanguage", "zh-CN")
+            .await
+            .unwrap();
+        let fixture = episode_nfo_fixture(
+            "initial_scan_nfo_stream_languages",
+            "南方公园",
+            SOUTH_PARK_EPISODE_NFO,
+        );
+        persist_scanned_episode_fixture(&db, &fixture, None, None).await;
+
+        let parsed = parse_sidecar_metadata_for_item(&fixture.episode_path, "Episode").await;
+        assert_eq!(parsed.preferred_metadata_language, None);
+        let stored = MediaItems::find_by_id(&fixture.episode_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.preferred_metadata_language, None);
+        assert_eq!(stored.lock_data, 0);
+
+        let tmdb_base = spawn_mock_tmdb_episode_server().await;
+        fetch_and_apply_episode_tmdb_metadata(
+            &db,
+            &fixture.episode_id,
+            "test-key",
+            &reqwest::Client::new(),
+            Some(&tmdb_base),
+            MetadataRefreshPolicy::automatic(false),
+        )
+        .await
+        .unwrap();
+
+        let refreshed = MediaItems::find_by_id(&fixture.episode_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            refreshed.overview.as_deref(),
+            Some("南方公园的男孩们遇到了外星人。")
+        );
+        assert_eq!(refreshed.lock_data, 0);
+        assert_stream_languages_preserved(&db, &fixture.episode_id).await;
+        let _ = fs::remove_dir_all(&fixture.root);
+    }
+
+    #[tokio::test]
+    async fn daily_refresh_repairs_stored_stream_language_and_backfills_chinese_overview() {
+        let Some(db) = crate::db::test_db().await else {
+            return;
+        };
+        crate::db::settings::set(&db, "PreferredMetadataLanguage", "zh-CN")
+            .await
+            .unwrap();
+        let fixture = episode_nfo_fixture(
+            "daily_refresh_stored_stream_language",
+            "我的英雄学院",
+            MY_HERO_EPISODE_NFO,
+        );
+        persist_scanned_episode_fixture(
+            &db,
+            &fixture,
+            Some("jpn"),
+            Some("Izuku Midoriya dreams of becoming a hero."),
+        )
+        .await;
+        MediaItems::update(media_items::ActiveModel {
+            id: Set(fixture.episode_id.clone()),
+            tmdb_metadata_version: Set(4),
+            premiere_date: Set(Some("2016-04-03".to_string())),
+            production_year: Set(Some(2016)),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        crate::db::provider_ids::upsert(&db, &fixture.episode_id, "Tmdb", "62085")
+            .await
+            .unwrap();
+
+        let repaired = repair_stream_derived_metadata_languages(&db).await.unwrap();
+        assert!(repaired >= 1);
+        let repaired_item = MediaItems::find_by_id(&fixture.episode_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(repaired_item.preferred_metadata_language, None);
+
+        let tmdb_base = spawn_mock_tmdb_episode_server().await;
+        let refreshed =
+            batch_fetch_episode_tmdb(&db, "test-key", &reqwest::Client::new(), Some(&tmdb_base))
+                .await
+                .unwrap();
+        assert!(refreshed >= 1);
+
+        let item = MediaItems::find_by_id(&fixture.episode_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            item.overview.as_deref(),
+            Some("南方公园的男孩们遇到了外星人。")
+        );
+        assert_eq!(item.preferred_metadata_language, None);
+        assert_eq!(item.lock_data, 0);
+        assert_stream_languages_preserved(&db, &fixture.episode_id).await;
+        let _ = fs::remove_dir_all(&fixture.root);
+    }
+
+    #[tokio::test]
+    async fn daily_refresh_preserves_existing_chinese_overview_with_stream_language_nfo() {
+        let Some(db) = crate::db::test_db().await else {
+            return;
+        };
+        crate::db::settings::set(&db, "PreferredMetadataLanguage", "zh-CN")
+            .await
+            .unwrap();
+        let fixture = episode_nfo_fixture(
+            "preserve_chinese_overview_stream_language",
+            "假面骑士Kabuto",
+            KABUTO_EPISODE_NFO,
+        );
+        persist_scanned_episode_fixture(
+            &db,
+            &fixture,
+            Some("jpn"),
+            Some("天道总司以假面骑士Kabuto的身份战斗。"),
+        )
+        .await;
+
+        repair_stream_derived_metadata_language(&db, &fixture.episode_id)
+            .await
+            .unwrap();
+        let tmdb_base = spawn_mock_tmdb_episode_server().await;
+        fetch_and_apply_episode_tmdb_metadata(
+            &db,
+            &fixture.episode_id,
+            "test-key",
+            &reqwest::Client::new(),
+            Some(&tmdb_base),
+            MetadataRefreshPolicy::automatic(true),
+        )
+        .await
+        .unwrap();
+
+        let item = MediaItems::find_by_id(&fixture.episode_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            item.overview.as_deref(),
+            Some("天道总司以假面骑士Kabuto的身份战斗。")
+        );
+        assert_eq!(item.lock_data, 0);
+        assert_stream_languages_preserved(&db, &fixture.episode_id).await;
+        let _ = fs::remove_dir_all(&fixture.root);
+    }
+
+    #[tokio::test]
+    async fn english_tmdb_overview_is_translated_when_chinese_tmdb_text_is_missing() {
+        let Some(db) = crate::db::test_db().await else {
+            return;
+        };
+        crate::db::settings::set(&db, "PreferredMetadataLanguage", "zh-CN")
+            .await
+            .unwrap();
+        let fixture = episode_nfo_fixture(
+            "translate_english_tmdb_overview",
+            "南方公园",
+            SOUTH_PARK_EPISODE_NFO,
+        );
+        persist_scanned_episode_fixture(
+            &db,
+            &fixture,
+            Some("eng"),
+            Some("The boys encounter aliens."),
+        )
+        .await;
+        let llm_base = spawn_mock_llm_server(
+            r#"{"choices":[{"message":{"content":"{\"overview\":\"男孩们遇到了外星人。\"}"}}]}"#,
+        )
+        .await;
+        crate::db::settings::set(&db, TMDB_LLM_ENABLED_KEY, "true")
+            .await
+            .unwrap();
+        crate::db::settings::set(&db, TMDB_LLM_API_KEY_KEY, "test-key")
+            .await
+            .unwrap();
+        crate::db::settings::set(&db, TMDB_LLM_BASE_URL_KEY, &llm_base)
+            .await
+            .unwrap();
+        crate::db::settings::set(&db, TMDB_LLM_MODEL_KEY, "test-model")
+            .await
+            .unwrap();
+
+        let tmdb_base = spawn_mock_tmdb_episode_server_with_overview(
+            "The boys encounter aliens in South Park.",
+        )
+        .await;
+        fetch_and_apply_episode_tmdb_metadata(
+            &db,
+            &fixture.episode_id,
+            "test-key",
+            &reqwest::Client::new(),
+            Some(&tmdb_base),
+            MetadataRefreshPolicy::automatic(true),
+        )
+        .await
+        .unwrap();
+
+        let item = MediaItems::find_by_id(&fixture.episode_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.overview.as_deref(), Some("男孩们遇到了外星人。"));
+        assert_eq!(item.lock_data, 0);
+        let _ = fs::remove_dir_all(&fixture.root);
+    }
+
+    const SOUTH_PARK_EPISODE_NFO: &str = r#"<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<episodedetails>
+  <title>Cartman Gets an Anal Probe</title>
+  <season>1</season>
+  <episode>1</episode>
+  <plot>The boys encounter aliens in South Park.</plot>
+  <fileinfo>
+    <streamdetails>
+      <video><codec>h264</codec><width>1920</width><height>1080</height></video>
+      <audio><codec>aac</codec><language>eng</language><channels>2</channels></audio>
+      <subtitle><language>chi</language></subtitle>
+    </streamdetails>
+  </fileinfo>
+</episodedetails>
+"#;
+
+    const MY_HERO_EPISODE_NFO: &str = r#"<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<episodedetails>
+  <title>Izuku Midoriya: Origin</title>
+  <season>1</season>
+  <episode>1</episode>
+  <plot>Izuku Midoriya dreams of becoming a hero.</plot>
+  <fileinfo>
+    <streamdetails>
+      <audio><codec>aac</codec><language>jpn</language></audio>
+      <subtitle><language>chi</language></subtitle>
+    </streamdetails>
+  </fileinfo>
+</episodedetails>
+"#;
+
+    const KABUTO_EPISODE_NFO: &str = r#"<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<episodedetails>
+  <title>The Strongest Man</title>
+  <season>1</season>
+  <episode>1</episode>
+  <plot>Tendou Souji transforms into Kamen Rider Kabuto.</plot>
+  <fileinfo>
+    <streamdetails>
+      <audio><codec>ac3</codec><language>jpn</language></audio>
+      <subtitle><language>chi</language></subtitle>
+    </streamdetails>
+  </fileinfo>
+</episodedetails>
+"#;
+
+    struct EpisodeNfoFixture {
+        root: PathBuf,
+        episode_path: PathBuf,
+        series_id: String,
+        season_id: String,
+        episode_id: String,
+        series_title: String,
+    }
+
+    fn episode_nfo_fixture(name: &str, series_title: &str, nfo: &str) -> EpisodeNfoFixture {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("jellyfin-rs-nfo-lang-{name}-{nonce}"));
+        let season = root.join(series_title).join("Season 01");
+        fs::create_dir_all(&season).unwrap();
+        fs::write(
+            root.join(series_title).join("tvshow.nfo"),
+            format!("<tvshow><title>{series_title}</title><tmdbid>2190</tmdbid></tvshow>"),
+        )
+        .unwrap();
+        let episode_path = season.join(format!("{series_title} S01E01.strm"));
+        fs::write(&episode_path, "https://example.test/episode.mkv").unwrap();
+        fs::write(episode_path.with_extension("nfo"), nfo).unwrap();
+        EpisodeNfoFixture {
+            series_id: format!("series-{name}-{nonce}"),
+            season_id: format!("season-{name}-{nonce}"),
+            episode_id: format!("episode-{name}-{nonce}"),
+            episode_path,
+            series_title: series_title.to_string(),
+            root,
+        }
+    }
+
+    async fn persist_scanned_episode_fixture(
+        db: &sea_orm::DatabaseConnection,
+        fixture: &EpisodeNfoFixture,
+        stored_language: Option<&str>,
+        stored_overview: Option<&str>,
+    ) {
+        let parsed = parse_sidecar_metadata_for_item(&fixture.episode_path, "Episode").await;
+        upsert_media_item(
+            db,
+            &ScannedMediaItem {
+                id: fixture.series_id.clone(),
+                title: fixture.series_title.clone(),
+                path: fixture
+                    .root
+                    .join(&fixture.series_title)
+                    .to_string_lossy()
+                    .into_owned(),
+                library_id: "tv".to_string(),
+                parent_id: "tv".to_string(),
+                item_type: "Series".to_string(),
+                is_folder: true,
+                modified_at: 1,
+                created_at: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        upsert_media_item(
+            db,
+            &ScannedMediaItem {
+                id: fixture.season_id.clone(),
+                title: "Season 1".to_string(),
+                path: fixture
+                    .episode_path
+                    .parent()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                library_id: "tv".to_string(),
+                parent_id: fixture.series_id.clone(),
+                item_type: "Season".to_string(),
+                is_folder: true,
+                season_number: Some(1),
+                modified_at: 1,
+                created_at: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        upsert_media_item(
+            db,
+            &ScannedMediaItem {
+                id: fixture.episode_id.clone(),
+                title: parsed
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| "Episode".to_string()),
+                path: fixture.episode_path.to_string_lossy().into_owned(),
+                library_id: "tv".to_string(),
+                parent_id: fixture.season_id.clone(),
+                item_type: "Episode".to_string(),
+                overview: stored_overview
+                    .map(ToString::to_string)
+                    .or(parsed.overview.clone()),
+                preferred_metadata_language: stored_language
+                    .map(ToString::to_string)
+                    .or(parsed.preferred_metadata_language.clone()),
+                season_number: parsed.season_number.or(Some(1)),
+                episode_number: parsed.episode_number.or(Some(1)),
+                premiere_date: parsed.premiere_date.clone(),
+                lock_data: Some(false),
+                modified_at: 1,
+                created_at: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        crate::db::provider_ids::upsert(db, &fixture.series_id, "Tmdb", "2190")
+            .await
+            .unwrap();
+        insert_stream(db, &fixture.episode_id, 1, "Audio", "jpn").await;
+        insert_stream(db, &fixture.episode_id, 2, "Subtitle", "chi").await;
+        if stored_language == Some("eng") {
+            // Keep the English audio language used by South Park fixtures.
+            MediaStreams::update(media_streams::ActiveModel {
+                id: Set(format!("{}-1", fixture.episode_id)),
+                language: Set(Some("eng".to_string())),
+                ..Default::default()
+            })
+            .exec(db)
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn insert_stream(
+        db: &sea_orm::DatabaseConnection,
+        item_id: &str,
+        index: i64,
+        stream_type: &str,
+        language: &str,
+    ) {
+        MediaStreams::insert(media_streams::ActiveModel {
+            id: Set(format!("{item_id}-{index}")),
+            item_id: Set(item_id.to_string()),
+            stream_index: Set(index),
+            stream_type: Set(stream_type.to_string()),
+            language: Set(Some(language.to_string())),
+            is_default: Set(0),
+            is_forced: Set(0),
+            is_hearing_impaired: Set(0),
+            is_external: Set(0),
+            created_at: Set(1),
+            ..Default::default()
+        })
+        .exec_without_returning(db)
+        .await
+        .unwrap();
+    }
+
+    async fn assert_stream_languages_preserved(db: &sea_orm::DatabaseConnection, item_id: &str) {
+        let streams = MediaStreams::find()
+            .filter(media_streams::Column::ItemId.eq(item_id))
+            .all(db)
+            .await
+            .unwrap();
+        assert!(streams.iter().any(|stream| {
+            stream.stream_type == "Audio"
+                && matches!(stream.language.as_deref(), Some("eng" | "jpn"))
+        }));
+        assert!(streams.iter().any(|stream| {
+            stream.stream_type == "Subtitle" && stream.language.as_deref() == Some("chi")
+        }));
+    }
+
+    async fn spawn_mock_tmdb_episode_server() -> String {
+        spawn_mock_tmdb_episode_server_with_overview("").await
+    }
+
+    async fn spawn_mock_tmdb_episode_server_with_overview(forced_overview: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0_u8; 8192];
+                let read = tokio::io::AsyncReadExt::read(&mut socket, &mut buf)
+                    .await
+                    .unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                let overview = if !forced_overview.is_empty() {
+                    forced_overview
+                } else if request.contains("language=zh-CN") || request.contains("language=zh") {
+                    "南方公园的男孩们遇到了外星人。"
+                } else {
+                    "The boys encounter aliens in South Park."
+                };
+                let body = format!(
+                    "{{\"id\":62085,\"episode_number\":1,\"name\":\"Episode 1\",\"overview\":\"{overview}\",\"air_date\":\"2016-04-03\",\"vote_average\":8.1}}"
+                );
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),

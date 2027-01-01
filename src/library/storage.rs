@@ -866,11 +866,19 @@ pub async fn apply_local_metadata_refresh(
         metadata.original_language,
         "OriginalLanguage"
     );
-    refresh_optional!(
-        preferred_metadata_language,
-        metadata.preferred_metadata_language,
-        "MetadataLanguage"
-    );
+    if !locked("MetadataLanguage") {
+        if let Some(language) = metadata.preferred_metadata_language.clone() {
+            if replace_metadata || item.preferred_metadata_language.is_none() {
+                active.preferred_metadata_language = Set(Some(language));
+            }
+        } else if item
+            .preferred_metadata_language
+            .as_deref()
+            .is_some_and(crate::library::metadata::language_looks_like_stream_code)
+        {
+            active.preferred_metadata_language = Set(None);
+        }
+    }
     refresh_optional!(
         preferred_metadata_country_code,
         metadata.preferred_metadata_country_code,

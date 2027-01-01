@@ -1771,6 +1771,15 @@ async fn run_local_refresh_job(
     let stored_item_id = upsert_media_item(db, &job.item).await?;
     job.item.id = stored_item_id.clone();
     upsert_media_metadata(db, &job.item.id, &job.parsed_metadata).await?;
+    if let Err(error) =
+        crate::library::tmdb_metadata::repair_stream_derived_metadata_language(db, &job.item.id)
+            .await
+    {
+        tracing::debug!(
+            "failed to repair stream-derived metadata language for {}: {error:#}",
+            job.item.id
+        );
+    }
     if job.clear_folder_metadata {
         clear_scraped_folder_metadata(db, &job.item.id).await;
     }
@@ -4046,5 +4055,63 @@ mod tests {
             .into_iter()
             .map(|stream| stream.stream_type)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn scan_does_not_store_nfo_audio_or_subtitle_language_as_metadata_language() {
+        let Some(db) = crate::db::test_db().await else {
+            return;
+        };
+        let root = test_dir("scan_does_not_store_nfo_audio_or_subtitle_language");
+        let season = root.join("南方公园").join("Season 01");
+        fs::create_dir_all(&season).unwrap();
+        fs::write(
+            root.join("南方公园").join("tvshow.nfo"),
+            "<tvshow><title>南方公园</title><tmdbid>2190</tmdbid></tvshow>",
+        )
+        .unwrap();
+        let episode = season.join("南方公园 S01E01.strm");
+        fs::write(&episode, "https://example.test/south-park.mkv").unwrap();
+        fs::write(
+            episode.with_extension("nfo"),
+            r#"<episodedetails>
+                <title>Cartman Gets an Anal Probe</title>
+                <season>1</season>
+                <episode>1</episode>
+                <plot>The boys encounter aliens in South Park.</plot>
+                <fileinfo><streamdetails>
+                    <audio><language>eng</language></audio>
+                    <subtitle><language>chi</language></subtitle>
+                </streamdetails></fileinfo>
+            </episodedetails>"#,
+        )
+        .unwrap();
+
+        let jobs = scan_jobs(&root, "tv", "tvshows").await;
+        let episode_job = jobs
+            .into_iter()
+            .find(|job| job.item.item_type == "Episode")
+            .expect("episode should be scanned");
+        assert_eq!(episode_job.item.preferred_metadata_language, None);
+        assert_eq!(
+            episode_job.parsed_metadata.preferred_metadata_language,
+            None
+        );
+        let episode_id = episode_job.item.id.clone();
+        refresh_without_running_probe(&db, episode_job).await;
+
+        let stored = MediaItems::find_by_id(&episode_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.preferred_metadata_language, None);
+        assert_eq!(stored.lock_data, 0);
+        assert_eq!(
+            stored.overview.as_deref(),
+            Some("The boys encounter aliens in South Park.")
+        );
+
+        let _ = fs::remove_dir_all(root);
     }
 }

@@ -551,7 +551,130 @@ fn titles_loosely_match(left: &str, right: &str) -> bool {
     if left.is_empty() || right.is_empty() {
         return false;
     }
-    left.contains(&right) || right.contains(&left)
+    let (short, long) = if left.chars().count() <= right.chars().count() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    if short.chars().count() < 4 || !long.contains(&short) {
+        return false;
+    }
+    let remainder = long.replacen(&short, "", 1);
+    remainder.is_empty() || remainder_looks_like_season_or_year(&remainder)
+}
+
+fn remainder_looks_like_season_or_year(remainder: &str) -> bool {
+    let trimmed = remainder.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    detect_season_number(trimmed).is_some()
+        || trimmed.chars().all(|ch| ch.is_ascii_digit())
+        || matches!(
+            trimmed,
+            "剧场版" | "劇場版" | "movie" | "themovie" | "ova" | "oad"
+        )
+}
+
+pub fn title_looks_like_extra_or_special(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "trailer",
+        "teaser",
+        "featurette",
+        "behind the scenes",
+        "making of",
+        "interview",
+        "deleted scene",
+        "extra",
+        "bonus",
+        "pv",
+        "cm",
+        "特典",
+        "花絮",
+        "预告",
+        "預告",
+        "特辑",
+        "特輯",
+        "映像特典",
+        "制作特辑",
+        "製作特輯",
+    ];
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+pub fn overview_contains_japanese_kana(text: &str) -> bool {
+    text.chars().any(|ch| {
+        let cp = ch as u32;
+        (0x3040..=0x30FF).contains(&cp) && cp != 0x30FB
+    })
+}
+
+pub fn overview_is_good_chinese(text: &str) -> bool {
+    crate::chinese::is_chinese(text) && !overview_contains_japanese_kana(text)
+}
+
+pub fn overview_needs_bangumi_retry(overview: Option<&str>) -> bool {
+    match overview.map(str::trim).filter(|value| !value.is_empty()) {
+        None => true,
+        Some(text) => overview_contains_japanese_kana(text),
+    }
+}
+
+/// Keep a leading Chinese synopsis and drop a Japanese original that was
+/// appended after it. Pure Japanese text is returned unchanged so callers can
+/// refuse to store it.
+pub fn strip_appended_japanese_original(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !overview_contains_japanese_kana(trimmed) {
+        return trimmed.to_string();
+    }
+
+    let paragraphs = trimmed
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    if paragraphs.len() > 1 {
+        let mut kept = Vec::new();
+        for paragraph in paragraphs {
+            if overview_is_good_chinese(paragraph) {
+                kept.push(paragraph);
+                continue;
+            }
+            if kept.is_empty() {
+                break;
+            }
+            break;
+        }
+        if !kept.is_empty() {
+            return kept.join("\n\n");
+        }
+    }
+
+    if let Some(index) = trimmed.char_indices().find_map(|(index, ch)| {
+        let cp = ch as u32;
+        ((0x3040..=0x30FF).contains(&cp) && cp != 0x30FB).then_some(index)
+    }) {
+        let prefix = trimmed[..index].trim();
+        if let Some(end) = prefix.rfind(['。', '！', '？']) {
+            let punct_len = prefix[end..]
+                .chars()
+                .next()
+                .map(char::len_utf8)
+                .unwrap_or(0);
+            let sentence = prefix[..end + punct_len].trim();
+            if overview_is_good_chinese(sentence) {
+                return sentence.to_string();
+            }
+        }
+        let prefix = prefix.trim_end_matches(['/', '|', '-', '—', ':', '：']);
+        if prefix.chars().count() >= 12 && overview_is_good_chinese(prefix) {
+            return prefix.to_string();
+        }
+    }
+
+    trimmed.to_string()
 }
 
 fn normalize_title(value: &str) -> String {
@@ -665,6 +788,55 @@ mod tests {
                 .id,
             2
         );
+        assert!(
+            pick_subject_match(&subjects, &["Gridman Universe 制作特辑"], Some(2023), None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn extra_titles_are_detected_and_unrelated_subjects_are_rejected() {
+        assert!(title_looks_like_extra_or_special(
+            "Gridman Universe 制作特辑"
+        ));
+        assert!(!title_looks_like_extra_or_special("Gridman Universe"));
+        let subjects = vec![BangumiSubject {
+            id: 9,
+            subject_type: 2,
+            name: "電光超人グリッドマン".to_string(),
+            name_cn: "电光超人古立特".to_string(),
+            date: Some("1993-04-03".to_string()),
+            ..Default::default()
+        }];
+        assert!(pick_subject_match(&subjects, &["Gridman Universe"], Some(2023), None).is_none());
+    }
+
+    #[test]
+    fn mixed_overview_strips_appended_japanese_original() {
+        assert_eq!(
+            strip_appended_japanese_original(
+                "少年离开家乡拯救村庄。\n\n主人公は村を救うために旅立つ。"
+            ),
+            "少年离开家乡拯救村庄。"
+        );
+        assert_eq!(
+            strip_appended_japanese_original("主人公は村を救うために旅立つ。"),
+            "主人公は村を救うために旅立つ。"
+        );
+        assert_eq!(
+            strip_appended_japanese_original(
+                "少年离开家乡拯救村庄。主人公は村を救うために旅立つ。"
+            ),
+            "少年离开家乡拯救村庄。"
+        );
+        assert!(overview_needs_bangumi_retry(Some(
+            "少年离开家乡拯救村庄。主人公は村を救うために旅立つ。"
+        )));
+        assert!(!overview_needs_bangumi_retry(Some(
+            "少年离开家乡拯救村庄。"
+        )));
+        assert!(overview_is_good_chinese("少年离开家乡拯救村庄。"));
+        assert!(!overview_is_good_chinese("主人公は村を救うために旅立つ。"));
     }
 
     #[test]

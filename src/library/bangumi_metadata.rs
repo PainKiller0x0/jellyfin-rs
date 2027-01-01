@@ -26,7 +26,13 @@ pub async fn fill_missing_bangumi(
                FROM media_items mi
                WHERE mi.item_type IN ('Movie', 'Series', 'Season', 'Episode')
                  AND mi.lock_data = 0
-                 AND (mi.overview IS NULL OR btrim(mi.overview) = '')
+                 AND mi.is_public = 1
+                 AND (mi.extra_type IS NULL OR btrim(mi.extra_type) = '')
+                 AND (
+                     mi.overview IS NULL
+                     OR btrim(mi.overview) = ''
+                     OR mi.overview ~ '[ぁ-ゖァ-ヺ]'
+                 )
                ORDER BY CASE mi.item_type
                    WHEN 'Series' THEN 0
                    WHEN 'Movie' THEN 1
@@ -80,7 +86,10 @@ pub(crate) async fn fill_bangumi_overview_for_item_with_config(
     if crate::library::tmdb_metadata::metadata_field_locked(&item, "Overview") {
         return Ok(false);
     }
-    if overview_is_present(item.overview.as_deref()) {
+    if !item_eligible_for_bangumi(&item) {
+        return Ok(false);
+    }
+    if !bangumi::overview_needs_bangumi_retry(item.overview.as_deref()) {
         return Ok(false);
     }
     if !matches!(
@@ -88,6 +97,22 @@ pub(crate) async fn fill_bangumi_overview_for_item_with_config(
         "Movie" | "Series" | "Season" | "Episode"
     ) {
         return Ok(false);
+    }
+    if item.item_type == "Season" && item.season_number == Some(0) {
+        tracing::debug!("Bangumi fallback skipped specials season for {}", item.id);
+        return Ok(false);
+    }
+
+    let retrying_existing = item
+        .overview
+        .as_deref()
+        .is_some_and(bangumi::overview_contains_japanese_kana);
+    if let Some(stripped) = stripped_retry_overview(item.overview.as_deref()) {
+        let mut active: media_items::ActiveModel = item.clone().into();
+        active.overview = Set(Some(stripped));
+        active.updated_at = Set(crate::util::now_unix());
+        active.update(db).await?;
+        return Ok(true);
     }
 
     let overview = match item.item_type.as_str() {
@@ -117,7 +142,18 @@ pub(crate) async fn fill_bangumi_overview_for_item_with_config(
         return Ok(false);
     };
 
-    let localized = localize_overview(db, client, &overview).await;
+    let Some(localized) = localize_overview(db, client, &overview).await else {
+        tracing::warn!(
+            "Bangumi overview for {item_id} was left empty because translation failed or the result was still Japanese"
+        );
+        if retrying_existing && item_has_bangumi_id(db, &item).await? {
+            let mut active: media_items::ActiveModel = item.clone().into();
+            active.overview = Set(None);
+            active.updated_at = Set(crate::util::now_unix());
+            active.update(db).await?;
+        }
+        return Ok(false);
+    };
     let mut active: media_items::ActiveModel = item.clone().into();
     active.overview = Set(Some(localized));
     active.updated_at = Set(crate::util::now_unix());
@@ -167,7 +203,13 @@ async fn episode_overview(
         );
         return Ok(None);
     };
-    let season_number = item.season_number.filter(|value| *value > 0).unwrap_or(1);
+    let Some(season_number) = item.season_number.filter(|value| *value >= 1) else {
+        tracing::debug!(
+            "Bangumi episode fallback skipped specials or unknown season for {}",
+            item.id
+        );
+        return Ok(None);
+    };
     let Some(series) = parent_series(db, item).await? else {
         return Ok(None);
     };
@@ -235,7 +277,10 @@ async fn resolve_subject(
             client,
             config,
             &series,
-            season_number.or(item.season_number).unwrap_or(1),
+            match season_number.or(item.season_number) {
+                Some(value) if value >= 1 => value,
+                _ => return Ok(None),
+            },
             item.production_year.or(series.production_year),
         )
         .await;
@@ -442,17 +487,78 @@ async fn localize_overview(
     db: &DatabaseConnection,
     client: &reqwest::Client,
     overview: &str,
-) -> String {
+) -> Option<String> {
     let language =
         crate::db::settings::get_non_empty_or_default(db, "PreferredMetadataLanguage", "zh-CN")
             .await;
-    crate::library::tmdb_metadata::localize_tmdb_overview(db, client, overview, &language).await
+    let cleaned = bangumi::strip_appended_japanese_original(overview);
+    if !crate::library::tmdb_metadata::language_prefers_chinese(&language) {
+        return non_empty(&cleaned);
+    }
+    if bangumi::overview_is_good_chinese(&cleaned) {
+        return Some(cleaned);
+    }
+
+    let translated =
+        crate::library::tmdb_metadata::localize_tmdb_overview(db, client, &cleaned, &language)
+            .await;
+    let translated = bangumi::strip_appended_japanese_original(&translated);
+    if bangumi::overview_is_good_chinese(&translated) {
+        return Some(translated);
+    }
+    None
 }
 
-fn overview_is_present(overview: Option<&str>) -> bool {
-    overview
+fn stripped_retry_overview(overview: Option<&str>) -> Option<String> {
+    let overview = overview.map(str::trim).filter(|value| !value.is_empty())?;
+    if !bangumi::overview_contains_japanese_kana(overview) {
+        return None;
+    }
+    let stripped = bangumi::strip_appended_japanese_original(overview);
+    (stripped != overview && bangumi::overview_is_good_chinese(&stripped)).then_some(stripped)
+}
+
+async fn item_has_bangumi_id(
+    db: &DatabaseConnection,
+    item: &media_items::Model,
+) -> anyhow::Result<bool> {
+    if crate::db::provider_ids::get(db, &item.id, bangumi::BANGUMI_PROVIDER)
+        .await?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    if let Some(series) = parent_series(db, item).await? {
+        return Ok(
+            crate::db::provider_ids::get(db, &series.id, bangumi::BANGUMI_PROVIDER)
+                .await?
+                .is_some(),
+        );
+    }
+    Ok(false)
+}
+
+fn item_eligible_for_bangumi(item: &media_items::Model) -> bool {
+    if item.is_public == 0 {
+        return false;
+    }
+    if item
+        .extra_type
+        .as_deref()
         .map(str::trim)
         .is_some_and(|value| !value.is_empty())
+    {
+        return false;
+    }
+    if bangumi::title_looks_like_extra_or_special(&item.title)
+        || item
+            .original_title
+            .as_deref()
+            .is_some_and(bangumi::title_looks_like_extra_or_special)
+    {
+        return false;
+    }
+    true
 }
 
 fn non_empty(value: &str) -> Option<String> {
@@ -675,6 +781,281 @@ mod tests {
         assert_eq!(episode.lock_data, 0);
     }
 
+    #[tokio::test]
+    async fn bangumi_specials_season_zero_does_not_receive_main_episode_overview() {
+        let Some(db) = crate::db::test_db().await else {
+            return;
+        };
+        insert_item(
+            &db,
+            "series-86",
+            "Series",
+            "86",
+            Some("系列简介"),
+            None,
+            None,
+        )
+        .await;
+        insert_item(
+            &db,
+            "season-86-0",
+            "Season",
+            "Specials",
+            None,
+            Some("series-86"),
+            Some(0),
+        )
+        .await;
+        insert_episode(&db, "episode-86-s00e01", "season-86-0", 0, 1).await;
+        crate::db::provider_ids::upsert(&db, "series-86", BANGUMI_PROVIDER, "8600")
+            .await
+            .unwrap();
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let base_url = spawn_mock_bangumi_server(captured.clone(), 200).await;
+        let config = test_config(base_url);
+
+        assert!(
+            !fill_bangumi_overview_for_item_with_config(
+                &db,
+                &reqwest::Client::new(),
+                &config,
+                "episode-86-s00e01"
+            )
+            .await
+            .unwrap()
+        );
+        let episode = MediaItems::find_by_id("episode-86-s00e01")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(episode.overview.as_deref().unwrap_or("").is_empty());
+        assert_eq!(episode.lock_data, 0);
+        let requests = captured.lock().unwrap().clone();
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.contains("GET /v0/episodes")),
+            "season 0 specials must not fetch main-season Bangumi episodes"
+        );
+    }
+
+    #[tokio::test]
+    async fn bangumi_hidden_extras_are_not_matched_to_unrelated_subjects() {
+        let Some(db) = crate::db::test_db().await else {
+            return;
+        };
+        insert_extra_movie(
+            &db,
+            "gridman-extra-hidden",
+            "Gridman Universe 制作特辑",
+            false,
+            Some("Featurette"),
+        )
+        .await;
+        insert_extra_movie(
+            &db,
+            "gridman-extra-public",
+            "Gridman Universe Interview",
+            true,
+            Some("Interview"),
+        )
+        .await;
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let base_url = spawn_mock_bangumi_server(captured.clone(), 200).await;
+        let config = test_config(base_url);
+
+        assert!(
+            !fill_bangumi_overview_for_item_with_config(
+                &db,
+                &reqwest::Client::new(),
+                &config,
+                "gridman-extra-hidden"
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !fill_bangumi_overview_for_item_with_config(
+                &db,
+                &reqwest::Client::new(),
+                &config,
+                "gridman-extra-public"
+            )
+            .await
+            .unwrap()
+        );
+
+        for id in ["gridman-extra-hidden", "gridman-extra-public"] {
+            let item = MediaItems::find_by_id(id).one(&db).await.unwrap().unwrap();
+            assert!(item.overview.as_deref().unwrap_or("").is_empty());
+            assert_eq!(item.lock_data, 0);
+            assert!(
+                crate::db::provider_ids::get(&db, id, BANGUMI_PROVIDER)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(captured.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bangumi_translation_failure_does_not_store_japanese() {
+        let Some(db) = crate::db::test_db().await else {
+            return;
+        };
+        crate::db::settings::set(&db, "PreferredMetadataLanguage", "zh-CN")
+            .await
+            .unwrap();
+        crate::db::settings::set(
+            &db,
+            crate::library::tmdb_metadata::TMDB_LLM_ENABLED_KEY,
+            "true",
+        )
+        .await
+        .unwrap();
+        crate::db::settings::set(
+            &db,
+            crate::library::tmdb_metadata::TMDB_LLM_API_KEY_KEY,
+            "test-key",
+        )
+        .await
+        .unwrap();
+        crate::db::settings::set(
+            &db,
+            crate::library::tmdb_metadata::TMDB_LLM_BASE_URL_KEY,
+            "http://127.0.0.1:9",
+        )
+        .await
+        .unwrap();
+        insert_item(
+            &db,
+            "series-japanese",
+            "Series",
+            "葬送的芙莉莲",
+            None,
+            None,
+            None,
+        )
+        .await;
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let base_url = spawn_mock_bangumi_server_with_summary(
+            captured,
+            200,
+            "勇者一行が魔王を倒した後の物語。",
+        )
+        .await;
+        let config = test_config(base_url);
+
+        assert!(
+            !fill_bangumi_overview_for_item_with_config(
+                &db,
+                &reqwest::Client::new(),
+                &config,
+                "series-japanese"
+            )
+            .await
+            .unwrap()
+        );
+        let stored = MediaItems::find_by_id("series-japanese")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.overview.as_deref().unwrap_or("").is_empty());
+        assert_eq!(stored.lock_data, 0);
+    }
+
+    #[tokio::test]
+    async fn bangumi_retry_strips_mixed_overview_and_keeps_chinese() {
+        let Some(db) = crate::db::test_db().await else {
+            return;
+        };
+        insert_item(
+            &db,
+            "series-mixed",
+            "Series",
+            "葬送的芙莉莲",
+            Some("勇者一行击败魔王之后的故事。\n\n勇者一行が魔王を倒した後の物語。"),
+            None,
+            None,
+        )
+        .await;
+        crate::db::provider_ids::upsert(&db, "series-mixed", BANGUMI_PROVIDER, "100")
+            .await
+            .unwrap();
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let base_url = spawn_mock_bangumi_server(captured.clone(), 200).await;
+        let config = test_config(base_url);
+
+        assert!(
+            fill_bangumi_overview_for_item_with_config(
+                &db,
+                &reqwest::Client::new(),
+                &config,
+                "series-mixed"
+            )
+            .await
+            .unwrap()
+        );
+        let stored = MediaItems::find_by_id("series-mixed")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.overview.as_deref(),
+            Some("勇者一行击败魔王之后的故事。")
+        );
+        assert_eq!(stored.lock_data, 0);
+        assert!(captured.lock().unwrap().is_empty());
+    }
+
+    fn test_config(base_url: String) -> BangumiConfig {
+        BangumiConfig {
+            enabled: true,
+            base_url,
+            proxy_secret: None,
+            access_token: None,
+            user_agent: crate::bangumi::DEFAULT_USER_AGENT.to_string(),
+            rate_limit: std::time::Duration::ZERO,
+        }
+    }
+
+    async fn insert_extra_movie(
+        db: &DatabaseConnection,
+        id: &str,
+        title: &str,
+        is_public: bool,
+        extra_type: Option<&str>,
+    ) {
+        media_items::Entity::insert(media_items::ActiveModel {
+            id: Set(id.to_string()),
+            title: Set(title.to_string()),
+            path: Set(format!("/tmp/{id}")),
+            library_id: Set("lib".to_string()),
+            parent_id: Set(String::new()),
+            item_type: Set("Movie".to_string()),
+            extra_type: Set(extra_type.map(ToString::to_string)),
+            is_folder: Set(0),
+            is_public: Set(i64::from(is_public)),
+            production_year: Set(Some(2023)),
+            lock_data: Set(0),
+            modified_at: Set(1),
+            created_at: Set(1),
+            updated_at: Set(1),
+            ..Default::default()
+        })
+        .exec_without_returning(db)
+        .await
+        .unwrap();
+    }
+
     async fn insert_item(
         db: &DatabaseConnection,
         id: &str,
@@ -737,6 +1118,19 @@ mod tests {
     }
 
     async fn spawn_mock_bangumi_server(captured: Arc<Mutex<Vec<String>>>, status: u16) -> String {
+        spawn_mock_bangumi_server_with_summary(
+            captured,
+            status,
+            "勇者一行击败魔王之后的故事。\n脚本：xxx / 演出：yyy / 分镜：zzz",
+        )
+        .await
+    }
+
+    async fn spawn_mock_bangumi_server_with_summary(
+        captured: Arc<Mutex<Vec<String>>>,
+        status: u16,
+        summary: &'static str,
+    ) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -752,7 +1146,7 @@ mod tests {
                         .unwrap_or(0);
                     let request = String::from_utf8_lossy(&buf[..n]).to_string();
                     captured.lock().unwrap().push(request.clone());
-                    let (code, body) = mock_bangumi_response(&request, status);
+                    let (code, body) = mock_bangumi_response(&request, status, summary);
                     let reason = if code == 200 { "OK" } else { "ERROR" };
                     let response = format!(
                         "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -766,7 +1160,7 @@ mod tests {
         format!("http://{addr}")
     }
 
-    fn mock_bangumi_response(request: &str, status: u16) -> (u16, String) {
+    fn mock_bangumi_response(request: &str, status: u16, summary: &str) -> (u16, String) {
         if status != 200 {
             return (status, r#"{"title":"unavailable"}"#.to_string());
         }
@@ -787,17 +1181,49 @@ mod tests {
                         .to_string(),
                 );
             }
+            if request.contains("Gridman") {
+                return (
+                    200,
+                    r#"{"data":[{"id":900,"type":2,"name":"電光超人グリッドマン","name_cn":"电光超人古立特","summary":" unrelated","date":"1993-04-03"}]}"#
+                        .to_string(),
+                );
+            }
+            if request.contains("86") {
+                return (
+                    200,
+                    r#"{"data":[{"id":8600,"type":2,"name":"86―エイティシックス―","name_cn":"86","summary":"第一季简介","date":"2021-04-11"}]}"#
+                        .to_string(),
+                );
+            }
             return (
                 200,
-                r#"{"data":[{"id":100,"type":2,"name":"葬送のフリーレン","name_cn":"葬送的芙莉莲","summary":"勇者一行击败魔王之后的故事。\n脚本：xxx / 演出：yyy / 分镜：zzz","date":"2023-09-29"}]}"#
-                    .to_string(),
+                format!(
+                    r#"{{"data":[{{"id":100,"type":2,"name":"葬送のフリーレン","name_cn":"葬送的芙莉莲","summary":{},"date":"2023-09-29"}}]}}"#,
+                    serde_json::to_string(summary).unwrap()
+                ),
             );
         }
         if request.starts_with("GET /v0/subjects/100 ") || request.contains("GET /v0/subjects/100?")
         {
             return (
                 200,
-                r#"{"id":100,"type":2,"name":"葬送のフリーレン","name_cn":"葬送的芙莉莲","summary":"勇者一行击败魔王之后的故事。\n脚本：xxx / 演出：yyy / 分镜：zzz","date":"2023-09-29"}"#
+                format!(
+                    r#"{{"id":100,"type":2,"name":"葬送のフリーレン","name_cn":"葬送的芙莉莲","summary":{},"date":"2023-09-29"}}"#,
+                    serde_json::to_string(summary).unwrap()
+                ),
+            );
+        }
+        if request.contains("GET /v0/subjects/8600") {
+            return (
+                200,
+                r#"{"id":8600,"type":2,"name":"86―エイティシックス―","name_cn":"86","summary":"第一季简介","date":"2021-04-11"}"#
+                    .to_string(),
+            );
+        }
+        if request.contains("GET /v0/episodes") && request.contains("subject_id=8600") {
+            return (
+                200,
+                r#"{"data":[{"id":8601,"type":0,"name":"アンダーテイカー","name_cn":"","sort":1,"ep":1,"desc":"シンは仲間を失いながらも戦場を進む。"}],"total":1}"#
                     .to_string(),
             );
         }

@@ -292,54 +292,61 @@ pub async fn refresh_media_item(
         return Ok(true);
     }
 
-    let Some(api_key) = state
+    if let Some(api_key) = state
         .tmdb_api_key
         .read()
         .await
         .clone()
         .filter(|key| !key.is_empty())
-    else {
-        return Ok(true);
-    };
-    let tmdb_base_url = state.tmdb_proxy_url.read().await.clone();
-    let tmdb_client = state.tmdb_http_client().await;
-    match refreshed_item.item_type.as_str() {
-        "Movie" | "Series" => {
-            crate::library::tmdb_metadata::fetch_and_apply_tmdb_metadata(
-                &state.db,
-                item_id,
-                &refreshed_item.item_type,
-                &path,
-                &api_key,
-                &tmdb_client,
-                tmdb_base_url.as_deref(),
-                policy,
-            )
-            .await?;
+    {
+        let tmdb_base_url = state.tmdb_proxy_url.read().await.clone();
+        let tmdb_client = state.tmdb_http_client().await;
+        match refreshed_item.item_type.as_str() {
+            "Movie" | "Series" => {
+                crate::library::tmdb_metadata::fetch_and_apply_tmdb_metadata(
+                    &state.db,
+                    item_id,
+                    &refreshed_item.item_type,
+                    &path,
+                    &api_key,
+                    &tmdb_client,
+                    tmdb_base_url.as_deref(),
+                    policy,
+                )
+                .await?;
+            }
+            "Season" => {
+                crate::library::tmdb_metadata::fetch_and_apply_season_tmdb_metadata(
+                    &state.db,
+                    item_id,
+                    &api_key,
+                    &tmdb_client,
+                    tmdb_base_url.as_deref(),
+                    policy,
+                )
+                .await?;
+            }
+            "Episode" => {
+                crate::library::tmdb_metadata::fetch_and_apply_episode_tmdb_metadata(
+                    &state.db,
+                    item_id,
+                    &api_key,
+                    &tmdb_client,
+                    tmdb_base_url.as_deref(),
+                    policy,
+                )
+                .await?;
+            }
+            _ => {}
         }
-        "Season" => {
-            crate::library::tmdb_metadata::fetch_and_apply_season_tmdb_metadata(
-                &state.db,
-                item_id,
-                &api_key,
-                &tmdb_client,
-                tmdb_base_url.as_deref(),
-                policy,
-            )
-            .await?;
-        }
-        "Episode" => {
-            crate::library::tmdb_metadata::fetch_and_apply_episode_tmdb_metadata(
-                &state.db,
-                item_id,
-                &api_key,
-                &tmdb_client,
-                tmdb_base_url.as_deref(),
-                policy,
-            )
-            .await?;
-        }
-        _ => {}
+    }
+    if policy.refresh_metadata {
+        crate::library::bangumi_metadata::fill_bangumi_overview_for_item_or_warn(
+            &state.db,
+            &state.http_client,
+            item_id,
+        )
+        .await;
     }
     Ok(true)
 }
@@ -1906,21 +1913,39 @@ async fn run_metadata_fetch_job(
     tmdb_base_url: Option<&str>,
     provider_options: &crate::library::tmdb_metadata::TmdbLibraryProviderOptions,
 ) -> anyhow::Result<bool> {
-    if api_key.is_empty() {
+    if metadata_item_is_locked(&db, &job.item_id).await {
         return Ok(true);
     }
-    if metadata_item_is_locked(&db, &job.item_id).await {
+    if api_key.is_empty() {
+        crate::library::bangumi_metadata::fill_bangumi_overview_for_item_or_warn(
+            &db,
+            tmdb_client,
+            &job.item_id,
+        )
+        .await;
         return Ok(true);
     }
     let Some(policy) =
         provider_options.automatic_policy(&job.item_type, job.preserve_existing_metadata)
     else {
+        crate::library::bangumi_metadata::fill_bangumi_overview_for_item_or_warn(
+            &db,
+            tmdb_client,
+            &job.item_id,
+        )
+        .await;
         return Ok(true);
     };
 
     let metadata_ready = match job.item_type.as_str() {
         "Movie" | "Series" => {
             if tmdb_metadata_is_current(&db, &job.item_id, policy).await {
+                crate::library::bangumi_metadata::fill_bangumi_overview_for_item_or_warn(
+                    &db,
+                    tmdb_client,
+                    &job.item_id,
+                )
+                .await;
                 return Ok(true);
             }
             crate::library::tmdb_metadata::fetch_and_apply_tmdb_metadata(
@@ -1968,6 +1993,14 @@ async fn run_metadata_fetch_job(
             job.item_id
         );
     }
+    if metadata_ready {
+        crate::library::bangumi_metadata::fill_bangumi_overview_for_item_or_warn(
+            &db,
+            tmdb_client,
+            &job.item_id,
+        )
+        .await;
+    }
     Ok(metadata_ready)
 }
 
@@ -2002,6 +2035,17 @@ async fn run_post_scan_metadata_tasks(
         crate::library::douban_metadata::fill_missing_douban(db, douban_cookie).await
     {
         tracing::warn!("Douban metadata fetch failed: {error:#}");
+    }
+
+    match crate::util::http_client() {
+        Ok(client) => {
+            match crate::library::bangumi_metadata::fill_missing_bangumi(db, &client).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("post-scan Bangumi fallback filled {n} overview(s)"),
+                Err(error) => tracing::warn!("Bangumi metadata fallback failed: {error:#}"),
+            }
+        }
+        Err(error) => tracing::warn!("Bangumi HTTP client unavailable: {error:#}"),
     }
 
     run_provider_reconciliation(db).await;

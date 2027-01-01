@@ -1,3 +1,4 @@
+pub mod bangumi_metadata;
 pub mod classify;
 pub mod disc;
 pub mod douban_metadata;

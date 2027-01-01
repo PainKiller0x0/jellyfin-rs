@@ -299,6 +299,12 @@ async fn apply_tmdb_remote_search(
         },
     )
     .await?;
+    crate::library::bangumi_metadata::fill_bangumi_overview_for_item_or_warn(
+        &state.db,
+        &state.http_client,
+        item_id,
+    )
+    .await;
     Ok(Some(true))
 }
 

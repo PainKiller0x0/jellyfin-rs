@@ -8,6 +8,7 @@ import * as settingsApi from '@/services/settings';
 import { useAuthStore } from '@/stores/auth';
 import type {
   ApiKey,
+  BangumiClientConfiguration,
   DoubanClientConfiguration,
   TmdbClientConfiguration,
   TmdbLlmConfiguration
@@ -27,6 +28,8 @@ const savingTmdbLlm = ref(false);
 const runningTmdbLlmAudit = ref(false);
 const savingDouban = ref(false);
 const savingDoubanProvider = ref(false);
+const savingBangumi = ref(false);
+const savingBangumiProvider = ref(false);
 const savingApiKey = ref(false);
 const apiKeyDialogVisible = ref(false);
 const serverName = ref('');
@@ -39,9 +42,14 @@ const tmdbLlmBaseUrl = ref('');
 const tmdbLlmModel = ref('');
 const doubanCookie = ref('');
 const doubanProviderEnabled = ref(true);
+const bangumiProviderEnabled = ref(true);
+const bangumiBaseUrl = ref('https://api.bgm.tv');
+const bangumiProxySecret = ref('');
+const bangumiAccessToken = ref('');
 const tmdbConfig = ref<TmdbClientConfiguration | null>(null);
 const tmdbLlmConfig = ref<TmdbLlmConfiguration | null>(null);
 const doubanConfig = ref<DoubanClientConfiguration | null>(null);
+const bangumiConfig = ref<BangumiClientConfiguration | null>(null);
 const keys = ref<ApiKey[]>([]);
 const apiKeyFormRef = ref<FormInstance>();
 
@@ -71,6 +79,11 @@ const tmdbLlmAuditLabel = computed(() => {
 });
 const doubanHasCookie = computed(() => Boolean(doubanConfig.value?.HasCookie));
 const doubanEnabled = computed(() => Boolean(doubanConfig.value?.Configured ?? (doubanProviderEnabled.value && doubanHasCookie.value)));
+const bangumiEnabled = computed(() => Boolean(bangumiConfig.value?.Enabled ?? bangumiProviderEnabled.value));
+const bangumiHasProxy = computed(() => {
+  const baseUrl = bangumiConfig.value?.BaseUrl ?? bangumiBaseUrl.value;
+  return Boolean(baseUrl && baseUrl !== 'https://api.bgm.tv');
+});
 const settingsStats = computed(() => [
   {
     label: '服务器',
@@ -106,11 +119,12 @@ async function loadSettings() {
 
   loading.value = true;
   try {
-    const [system, tmdb, tmdbLlm, douban, apiKeys] = await Promise.all([
+    const [system, tmdb, tmdbLlm, douban, bangumi, apiKeys] = await Promise.all([
       serverApi.systemInfo(authStore.token),
       settingsApi.tmdbClientConfiguration(authStore.token),
       settingsApi.tmdbLlmConfiguration(authStore.token),
       settingsApi.doubanClientConfiguration(authStore.token),
+      settingsApi.bangumiClientConfiguration(authStore.token),
       settingsApi.apiKeys(authStore.token)
     ]);
     serverName.value = system.ServerName;
@@ -123,6 +137,9 @@ async function loadSettings() {
     tmdbLlmModel.value = tmdbLlm.Model;
     doubanConfig.value = douban;
     doubanProviderEnabled.value = douban.ProviderEnabled ?? Boolean(douban.Enabled);
+    bangumiConfig.value = bangumi;
+    bangumiProviderEnabled.value = bangumi.ProviderEnabled ?? Boolean(bangumi.Enabled);
+    bangumiBaseUrl.value = bangumi.BaseUrl || 'https://api.bgm.tv';
     keys.value = apiKeys.Items;
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '加载配置失败');
@@ -257,6 +274,48 @@ async function saveDoubanCookie() {
     ElMessage.error(error instanceof Error ? error.message : '保存豆瓣 Cookie 失败');
   } finally {
     savingDouban.value = false;
+  }
+}
+
+async function saveBangumiConfiguration() {
+  if (!authStore.token) {
+    return;
+  }
+
+  savingBangumi.value = true;
+  try {
+    await settingsApi.updateBangumiConfiguration(authStore.token, {
+      baseUrl: bangumiBaseUrl.value.trim() || 'https://api.bgm.tv',
+      proxySecret: bangumiProxySecret.value.trim() || null,
+      accessToken: bangumiAccessToken.value.trim() || null
+    });
+    bangumiProxySecret.value = '';
+    bangumiAccessToken.value = '';
+    ElMessage.success('Bangumi 配置已保存');
+    await loadSettings();
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '保存 Bangumi 配置失败');
+  } finally {
+    savingBangumi.value = false;
+  }
+}
+
+async function saveBangumiProviderEnabled(enabled: boolean) {
+  if (!authStore.token) {
+    return;
+  }
+
+  const previous = bangumiProviderEnabled.value;
+  savingBangumiProvider.value = true;
+  try {
+    await settingsApi.updateBangumiProviderEnabled(authStore.token, enabled);
+    ElMessage.success(enabled ? 'Bangumi 补全已启用' : 'Bangumi 补全已关闭');
+    await loadSettings();
+  } catch (error) {
+    bangumiProviderEnabled.value = previous;
+    ElMessage.error(error instanceof Error ? error.message : '保存 Bangumi 开关失败');
+  } finally {
+    savingBangumiProvider.value = false;
   }
 }
 
@@ -409,7 +468,7 @@ onMounted(loadSettings);
           </div>
           <div>
             <h2>元数据源</h2>
-            <p>配置 TMDb API Key 与豆瓣 Cookie。</p>
+            <p>配置 TMDb API Key、豆瓣 Cookie 与 Bangumi 反代。Bangumi 只补全空简介。</p>
           </div>
         </div>
 
@@ -472,6 +531,64 @@ onMounted(loadSettings);
             />
             <div class="settings-page__form-actions">
               <ElButton :loading="savingDouban" type="primary" @click="saveDoubanCookie">保存 Cookie</ElButton>
+            </div>
+          </section>
+
+          <section class="settings-page__source">
+            <div class="settings-page__source-head">
+              <div>
+                <h3>Bangumi</h3>
+                <span>仅补全 TMDb / NFO 仍为空的简介，不会覆盖已有字段。</span>
+              </div>
+              <div class="settings-page__tag-group">
+                <ElTag :type="bangumiEnabled ? 'success' : 'info'" effect="plain">
+                  {{ bangumiEnabled ? '已启用' : '已关闭' }}
+                </ElTag>
+                <ElTag :type="bangumiHasProxy ? 'success' : 'info'" effect="plain">
+                  {{ bangumiHasProxy ? '反代已配置' : '直连' }}
+                </ElTag>
+              </div>
+            </div>
+
+            <div class="settings-page__inline-control">
+              <span class="settings-page__field-label">启用 Bangumi 简介补全</span>
+              <ElSwitch
+                v-model="bangumiProviderEnabled"
+                :loading="savingBangumiProvider"
+                active-text="启用"
+                inactive-text="关闭"
+                @change="saveBangumiProviderEnabled"
+              />
+            </div>
+            <div class="settings-page__inline-control">
+              <ElInput
+                v-model.trim="bangumiBaseUrl"
+                clearable
+                maxlength="2048"
+                placeholder="https://bgm-api.painkiller.top"
+              />
+            </div>
+            <ElInput
+              v-model.trim="bangumiProxySecret"
+              class="settings-page__stacked-input"
+              placeholder="X-Proxy-Secret（留空则保留当前值）"
+              show-password
+              type="password"
+            />
+            <ElInput
+              v-model.trim="bangumiAccessToken"
+              class="settings-page__stacked-input"
+              placeholder="Access Token（可选，留空则保留当前值）"
+              show-password
+              type="password"
+            />
+            <div class="settings-page__source-note">
+              <span v-if="bangumiConfig?.HasProxySecret">已保存反代密钥。</span>
+              <span v-if="bangumiConfig?.HasAccessToken">已保存 Access Token。</span>
+              <span>请求会携带 User-Agent：{{ bangumiConfig?.UserAgent || 'PainKiller0x0/jellyfin-rs' }}</span>
+            </div>
+            <div class="settings-page__form-actions">
+              <ElButton :loading="savingBangumi" type="primary" @click="saveBangumiConfiguration">保存 Bangumi</ElButton>
             </div>
           </section>
 

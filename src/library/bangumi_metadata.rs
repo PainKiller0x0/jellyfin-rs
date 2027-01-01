@@ -22,7 +22,7 @@ pub async fn fill_missing_bangumi(
 
     let rows = db
         .query_all_raw(crate::db::helpers::pg_statement(
-            r#"SELECT mi.id
+            r#"SELECT mi.id, mi.overview
                FROM media_items mi
                WHERE mi.item_type IN ('Movie', 'Series', 'Season', 'Episode')
                  AND mi.lock_data = 0
@@ -49,6 +49,10 @@ pub async fn fill_missing_bangumi(
         let Ok(item_id) = row.get_str("id") else {
             continue;
         };
+        let overview = row.get_opt_str("overview").ok().flatten();
+        if !bangumi::overview_needs_bangumi_retry(overview.as_deref()) {
+            continue;
+        }
         match plan_bangumi_overview_fill(db, client, &config, &item_id).await {
             Ok(BangumiFillPlan::Done(true)) => filled += 1,
             Ok(BangumiFillPlan::Done(false)) => {}
@@ -1075,6 +1079,106 @@ mod tests {
             .unwrap()
         );
         let stored = MediaItems::find_by_id("series-mixed")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.overview.as_deref(),
+            Some("勇者一行击败魔王之后的故事。")
+        );
+        assert_eq!(stored.lock_data, 0);
+        assert!(captured.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bangumi_retry_keeps_chinese_overview_with_inline_japanese_names() {
+        let Some(db) = crate::db::test_db().await else {
+            return;
+        };
+        const OVERVIEW: &str = "平凡的中学二年级少年影山茂夫，因其微弱的存在感与名字茂夫的谐音被周遭人称为龙套（モブ），但不起眼的他其实是强大的天生超能力者。历经每一次的成长，龙套开始认为自己的超能力是危险的存在，为了不让超能力失控，龙套无意识的压抑著情感。虽然只想平凡的度过每一天，但各种麻烦却接二连三找上他，随着被压抑的情感在内心一点点膨胀，龙套体内积累的力量似乎也正蠢蠢欲动......";
+        insert_item(
+            &db,
+            "series-mob",
+            "Series",
+            "灵能百分百",
+            Some(OVERVIEW),
+            None,
+            None,
+        )
+        .await;
+        crate::db::provider_ids::upsert(&db, "series-mob", BANGUMI_PROVIDER, "100")
+            .await
+            .unwrap();
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let base_url = spawn_mock_bangumi_server(captured.clone(), 200).await;
+        let config = test_config(base_url);
+
+        assert!(
+            !fill_bangumi_overview_for_item_with_config(
+                &db,
+                &reqwest::Client::new(),
+                &config,
+                "series-mob"
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !fill_bangumi_overview_for_item_with_config(
+                &db,
+                &reqwest::Client::new(),
+                &config,
+                "series-mob"
+            )
+            .await
+            .unwrap()
+        );
+        let stored = MediaItems::find_by_id("series-mob")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.overview.as_deref(), Some(OVERVIEW));
+        assert_eq!(stored.lock_data, 0);
+        assert!(captured.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bangumi_retry_strips_japanese_original_appendix() {
+        let Some(db) = crate::db::test_db().await else {
+            return;
+        };
+        insert_item(
+            &db,
+            "series-appendix",
+            "Series",
+            "葬送的芙莉莲",
+            Some("勇者一行击败魔王之后的故事。\n[简介原文]\n勇者一行が魔王を倒した後の物語。"),
+            None,
+            None,
+        )
+        .await;
+        crate::db::provider_ids::upsert(&db, "series-appendix", BANGUMI_PROVIDER, "100")
+            .await
+            .unwrap();
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let base_url = spawn_mock_bangumi_server(captured.clone(), 200).await;
+        let config = test_config(base_url);
+
+        assert!(
+            fill_bangumi_overview_for_item_with_config(
+                &db,
+                &reqwest::Client::new(),
+                &config,
+                "series-appendix"
+            )
+            .await
+            .unwrap()
+        );
+        let stored = MediaItems::find_by_id("series-appendix")
             .one(&db)
             .await
             .unwrap()

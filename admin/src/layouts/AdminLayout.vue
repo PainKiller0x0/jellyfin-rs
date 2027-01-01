@@ -71,7 +71,7 @@ const menuItems: MenuItem[] = [
     title: '设置',
     icon: 'Setting',
     description: '配置服务器、元数据源和密钥',
-    keywords: 'tmdb 豆瓣 api key server setting'
+    keywords: 'tmdb 豆瓣 bangumi api key server setting'
   }
 ];
 

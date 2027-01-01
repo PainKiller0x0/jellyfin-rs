@@ -9,7 +9,7 @@
 - Jellyfin/Emby API 兼容：支持登录、用户、媒体库视图、媒体列表、详情、搜索、过滤、收藏、播放状态、会话、图片和元数据管理等常用接口。
 - 直播放流：视频、音频、外挂字幕直出，支持 HTTP Range 和 `206 Partial Content`，适配常见 Jellyfin/Emby 客户端的直接播放路径。
 - 媒体库扫描：支持电影、剧集、季、集、混合内容识别，读取 `.nfo`，识别同目录海报/背景图/字幕，并通过 `ffprobe` 提取媒体流信息。
-- 元数据增强：支持 TMDb API Key、TMDb 代理、豆瓣 Cookie 配置，可补全影片、剧集、剧集分集、人物和远程图片信息。
+- 元数据增强：支持 TMDb API Key、TMDb 代理、豆瓣 Cookie 和 Bangumi 反代配置。TMDb 仍是主数据源，Bangumi 只补全仍然为空的简介。
 - STRM 与远程媒体：支持 `.strm` 文件，能解析本地路径、相对路径、`file://`、HTTP/HTTPS 目标并用于分类和直播放流。
 - 中文体验：包含简繁转换、中文搜索增强、可选拼音排序等面向中文媒体库的能力。
 - 管理后台：内置 Vue 3 管理界面，可管理媒体库、用户、计划任务、服务器设置、API Key、播放统计、活动日志和请求日志。
@@ -25,7 +25,7 @@
 - 直接播放本地文件或 STRM 指向的远程文件。
 - 同步播放进度、收藏、已播放状态和活跃会话。
 - 上传、删除、下载本地或远程封面图片。
-- 通过管理后台维护服务器名称、TMDb、豆瓣、API Key 和用户。
+- 通过管理后台维护服务器名称、TMDb、豆瓣、Bangumi、API Key 和用户。
 
 暂未实现或仅提供占位响应的能力：
 
@@ -125,6 +125,9 @@ docker compose up --build
 
 媒体入库的数据库连接池和队列容量会根据 CPU 核心数自动计算；扫描根目录和刷新任务并发可通过上表环境变量在合理范围内覆盖，以便按 VPS 配置调节。
 | `JELLYFIN_RS_TMDB_API_KEY` | 无 | 启动时读取的 TMDb API Key，也可在后台设置 |
+| `JELLYFIN_RS_BANGUMI_BASE_URL` | `https://api.bgm.tv` | Bangumi API 根地址，可指向自建反代；会去掉末尾斜杠 |
+| `JELLYFIN_RS_BANGUMI_PROXY_SECRET` | 无 | 若设置，每次 Bangumi 请求都会带 `X-Proxy-Secret` |
+| `JELLYFIN_RS_BANGUMI_ACCESS_TOKEN` | 无 | 若设置，每次 Bangumi 请求都会带 `Authorization: Bearer` |
 | `JELLYFIN_RS_IP2REGION_V4_XDB` | 内置数据库 | 自定义 IPv4 离线归属地库路径 |
 
 STRM Assistant 相关配置既可通过数据库中的 `sa.*` 设置保存，也可用环境变量覆盖。常用变量包括：

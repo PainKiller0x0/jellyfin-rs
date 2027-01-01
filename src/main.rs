@@ -22,6 +22,7 @@ use tracing::info;
 use uuid::Uuid;
 
 mod app;
+mod bangumi;
 mod chapters;
 mod chinese;
 mod config;
@@ -395,6 +396,32 @@ async fn async_main() -> anyhow::Result<()> {
         });
     } else if run_startup_metadata_backfill {
         tracing::info!("startup Douban metadata backfill skipped: Douban provider is disabled");
+    }
+
+    if run_startup_metadata_backfill {
+        let bangumi_database_url = database_url.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+            let bangumi_db = match crate::db::background_connection(&bangumi_database_url).await {
+                Ok(db) => db,
+                Err(error) => {
+                    tracing::warn!("background Bangumi metadata task skipped: {error:#}");
+                    return;
+                }
+            };
+            let client = match crate::util::http_client() {
+                Ok(client) => client,
+                Err(error) => {
+                    tracing::warn!("background Bangumi metadata task skipped: {error:#}");
+                    return;
+                }
+            };
+            match library::bangumi_metadata::fill_missing_bangumi(&bangumi_db, &client).await {
+                Ok(0) => tracing::info!("No missing Bangumi overviews to fill"),
+                Ok(n) => tracing::info!("Filled Bangumi overviews for {n} items"),
+                Err(e) => tracing::warn!("fill_missing_bangumi failed: {e:#}"),
+            }
+        });
     }
 
     let api_routes = jellyfin::routes::api_routes().route_layer(

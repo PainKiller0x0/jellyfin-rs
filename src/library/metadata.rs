@@ -1175,12 +1175,39 @@ pub(crate) fn is_video_dimension_year(path: &Path, year: i64) -> bool {
 }
 
 fn decode_xml_text(value: &str) -> String {
-    value
+    let stripped = strip_cdata_wrappers(value);
+    stripped
         .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+}
+
+/// Strip XML CDATA wrappers left in NFO text nodes.
+///
+/// The lightweight tag parser copies the raw inner text, so a plot written as
+/// `<plot><![CDATA[简介]]></plot>` would otherwise keep the literal wrappers.
+pub(crate) fn strip_cdata_wrappers(value: &str) -> String {
+    let mut current = value.to_string();
+    loop {
+        let trimmed = current.trim();
+        let Some(inner) = trimmed
+            .strip_prefix("<![CDATA[")
+            .and_then(|rest| rest.strip_suffix("]]>"))
+        else {
+            break;
+        };
+        current = inner.to_string();
+    }
+    if current.contains("<![CDATA[") || current.contains("]]>") {
+        current = current.replace("<![CDATA[", "").replace("]]>", "");
+    }
+    current
+}
+
+pub(crate) fn text_contains_cdata_wrapper(value: &str) -> bool {
+    value.contains("<![CDATA[") || value.contains("]]>")
 }
 
 #[cfg(test)]
@@ -1403,6 +1430,49 @@ mod tests {
         assert_eq!(episode.airs_after_season_number, Some(1));
         assert_eq!(episode.airs_before_season_number, Some(2));
         assert_eq!(episode.series_name.as_deref(), Some("Example Show"));
+    }
+
+    #[test]
+    fn nfo_cdata_wrappers_are_stripped_from_overview_and_text_fields() {
+        let mut metadata = ParsedMetadata::default();
+        merge_nfo_metadata_for_item(
+            &mut metadata,
+            r#"
+            <movie>
+                <title><![CDATA[龙猫]]></title>
+                <originaltitle><![CDATA[となりのトトロ]]></originaltitle>
+                <plot><![CDATA[姐妹俩搬到乡下后遇见了森林守护者龙猫。]]></plot>
+                <tagline><![CDATA[不可思议的夏天]]></tagline>
+                <studio><![CDATA[吉卜力]]></studio>
+            </movie>
+            "#,
+            "Movie",
+        );
+
+        assert_eq!(metadata.title.as_deref(), Some("龙猫"));
+        assert_eq!(metadata.original_title.as_deref(), Some("となりのトトロ"));
+        assert_eq!(
+            metadata.overview.as_deref(),
+            Some("姐妹俩搬到乡下后遇见了森林守护者龙猫。")
+        );
+        assert_eq!(metadata.tagline.as_deref(), Some("不可思议的夏天"));
+        assert_eq!(metadata.studios, ["吉卜力"]);
+        assert!(!metadata.overview.as_deref().unwrap().contains("<![CDATA["));
+        assert!(!metadata.overview.as_deref().unwrap().contains("]]>"));
+    }
+
+    #[test]
+    fn leftover_cdata_wrappers_are_removed_even_when_already_decoded() {
+        assert_eq!(
+            strip_cdata_wrappers("<![CDATA[大时代的故事]]>"),
+            "大时代的故事"
+        );
+        assert_eq!(
+            strip_cdata_wrappers("  <![CDATA[ <![CDATA[ nested ]]> ]]>  "),
+            " nested "
+        );
+        assert!(text_contains_cdata_wrapper("<![CDATA[大时代]]>"));
+        assert!(!text_contains_cdata_wrapper("大时代"));
     }
 
     #[test]

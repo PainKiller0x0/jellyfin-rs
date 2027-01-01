@@ -1,12 +1,9 @@
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use std::{collections::HashSet, time::Duration};
 
 use anyhow::{Context, bail};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set, sea_query::OnConflict,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, sea_query::OnConflict,
 };
 use serde::{Deserialize, Serialize};
 
@@ -837,14 +834,18 @@ pub async fn apply_local_metadata_refresh(
 
     let locked = |field: &str| crate::library::tmdb_metadata::metadata_field_locked(item, field);
     let mut active: media_items::ActiveModel = item.clone().into();
-    if !locked("Name")
-        && let Some(title) = metadata
+    if !locked("Name") {
+        if let Some(cleaned) = cleaned_cdata_text(Some(item.title.as_str())) {
+            active.title = Set(cleaned);
+        }
+        if let Some(title) = metadata
             .title
             .as_deref()
             .map(str::trim)
             .filter(|title| !title.is_empty())
-    {
-        active.title = Set(title.to_string());
+        {
+            active.title = Set(title.to_string());
+        }
     }
     macro_rules! refresh_optional {
         ($field:ident, $incoming:expr, $locked_field:literal) => {
@@ -853,12 +854,35 @@ pub async fn apply_local_metadata_refresh(
             }
         };
     }
-    refresh_optional!(overview, metadata.overview, "Overview");
+    if !locked("Overview") {
+        if let Some(cleaned) = cleaned_cdata_text(item.overview.as_deref()) {
+            active.overview = Set(Some(cleaned));
+        }
+        let stored_has_cdata = item
+            .overview
+            .as_deref()
+            .is_some_and(crate::library::metadata::text_contains_cdata_wrapper);
+        if (replace_metadata || item.overview.is_none() || stored_has_cdata)
+            && metadata.overview.is_some()
+        {
+            active.overview = Set(metadata.overview.clone());
+        }
+    }
     refresh_optional!(official_rating, metadata.official_rating, "OfficialRating");
     refresh_optional!(custom_rating, metadata.custom_rating, "OfficialRating");
+    if !locked("Name")
+        && let Some(cleaned) = cleaned_cdata_text(item.original_title.as_deref())
+    {
+        active.original_title = Set(Some(cleaned));
+    }
     refresh_optional!(original_title, metadata.original_title, "Name");
     refresh_optional!(sort_name, metadata.sort_name, "SortName");
     refresh_optional!(forced_sort_name, metadata.forced_sort_name, "SortName");
+    if !locked("Tagline")
+        && let Some(cleaned) = cleaned_cdata_text(item.tagline.as_deref())
+    {
+        active.tagline = Set(Some(cleaned));
+    }
     refresh_optional!(tagline, metadata.tagline, "Tagline");
     refresh_optional!(collection_name, metadata.collection_name, "Collections");
     refresh_optional!(
@@ -1258,58 +1282,97 @@ async fn resolve_named_values(
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
         .filter(|value| seen.insert(value.to_ascii_lowercase()))
-        .map(|value| {
-            (
-                stable_text_id(&format!("{table}:{}", value.to_ascii_lowercase())),
-                value.to_string(),
-            )
-        })
+        .map(|value| value.to_string())
         .collect::<Vec<_>>();
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
 
-    upsert_named_values(db, kind, &candidates).await?;
-    let names = candidates
-        .iter()
-        .map(|(_, name)| name.clone())
-        .collect::<Vec<_>>();
-    let existing = match kind {
-        NamedRelationKind::Genre => Genres::find()
-            .filter(genres::Column::Name.is_in(names.clone()))
-            .all(db)
-            .await?
-            .into_iter()
-            .map(|value| (value.name, value.id))
-            .collect::<HashMap<_, _>>(),
-        NamedRelationKind::Tag => Tags::find()
-            .filter(tags::Column::Name.is_in(names.clone()))
-            .all(db)
-            .await?
-            .into_iter()
-            .map(|value| (value.name, value.id))
-            .collect::<HashMap<_, _>>(),
-        NamedRelationKind::Studio => Studios::find()
-            .filter(studios::Column::Name.is_in(names))
-            .all(db)
-            .await?
-            .into_iter()
-            .map(|value| (value.name, value.id))
-            .collect::<HashMap<_, _>>(),
-    };
+    let mut resolved = Vec::with_capacity(candidates.len());
+    let mut missing = Vec::new();
+    for name in candidates {
+        if let Some(id) = find_named_id_case_insensitive(db, table, &name).await? {
+            resolved.push((id, name));
+        } else {
+            missing.push((
+                stable_text_id(&format!("{table}:{}", name.to_ascii_lowercase())),
+                name,
+            ));
+        }
+    }
 
-    candidates
-        .into_iter()
-        .map(|(_, name)| {
-            existing
-                .get(&name)
-                .cloned()
-                .map(|id| (id, name.clone()))
-                .ok_or_else(|| {
-                    anyhow::anyhow!("failed to resolve {table} row after upsert: {name}")
-                })
-        })
-        .collect()
+    if !missing.is_empty() {
+        upsert_named_values(db, kind, &missing).await?;
+        for (generated_id, name) in missing {
+            let id = find_named_id_case_insensitive(db, table, &name)
+                .await?
+                .unwrap_or(generated_id);
+            resolved.push((id, name));
+        }
+    }
+
+    Ok(resolved)
+}
+
+pub(crate) async fn upsert_named_value_case_insensitive(
+    db: &DatabaseConnection,
+    table: &str,
+    name: &str,
+) -> anyhow::Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("named relation value is empty");
+    }
+    if let Some(id) = find_named_id_case_insensitive(db, table, name).await? {
+        return Ok(id);
+    }
+
+    let generated_id = stable_text_id(&format!("{table}:{}", name.to_ascii_lowercase()));
+    let kind = match table {
+        "genres" => NamedRelationKind::Genre,
+        "tags" => NamedRelationKind::Tag,
+        "studios" => NamedRelationKind::Studio,
+        _ => bail!("unsupported named relation table: {table}"),
+    };
+    upsert_named_values(db, kind, &[(generated_id.clone(), name.to_string())]).await?;
+    Ok(find_named_id_case_insensitive(db, table, name)
+        .await?
+        .unwrap_or(generated_id))
+}
+
+async fn find_named_id_case_insensitive(
+    db: &DatabaseConnection,
+    table: &str,
+    name: &str,
+) -> anyhow::Result<Option<String>> {
+    let sql = match table {
+        "genres" => "SELECT id FROM genres WHERE lower(name) = lower(?) LIMIT 1",
+        "tags" => "SELECT id FROM tags WHERE lower(name) = lower(?) LIMIT 1",
+        "studios" => "SELECT id FROM studios WHERE lower(name) = lower(?) LIMIT 1",
+        _ => bail!("unsupported named relation table: {table}"),
+    };
+    let row = db
+        .query_one_raw(crate::db::helpers::pg_statement(
+            sql,
+            vec![name.to_string().into()],
+        ))
+        .await
+        .with_context(|| format!("failed to look up {table} by name: {name}"))?;
+    Ok(row.and_then(|row| {
+        use crate::db::row_ext::QueryResultExt;
+        row.get_str("id").ok()
+    }))
+}
+
+fn cleaned_cdata_text(value: Option<&str>) -> Option<String> {
+    let value = value?;
+    if !crate::library::metadata::text_contains_cdata_wrapper(value) {
+        return None;
+    }
+    let cleaned = crate::library::metadata::strip_cdata_wrappers(value)
+        .trim()
+        .to_string();
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 async fn link_named_relations(
@@ -2138,6 +2201,7 @@ mod tests {
         media_people,
         media_streams::{self, Entity as MediaStreams},
         media_studios, media_tags,
+        studios::{self, Entity as Studios},
         user_data::Entity as UserData,
         users::{self, Entity as Users},
     };
@@ -2512,6 +2576,99 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn local_metadata_refresh_strips_stored_cdata_wrappers() {
+        let Some(db) = crate::db::test_db().await else {
+            return;
+        };
+        let mut item = scanned_movie("movie-cdata-refresh", "<![CDATA[龙猫]]>");
+        item.overview = Some("<![CDATA[姐妹俩遇见了龙猫。]]>".to_string());
+        upsert_media_item(&db, &item).await.unwrap();
+        let row = MediaItems::find_by_id(&item.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let metadata = ParsedMetadata {
+            has_nfo: true,
+            title: Some("龙猫".to_string()),
+            overview: Some("姐妹俩遇见了龙猫。".to_string()),
+            ..Default::default()
+        };
+
+        apply_local_metadata_refresh(&db, &row, &metadata, false)
+            .await
+            .unwrap();
+
+        let row = MediaItems::find_by_id(&item.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.title, "龙猫");
+        assert_eq!(row.overview.as_deref(), Some("姐妹俩遇见了龙猫。"));
+        assert_eq!(row.lock_data, 0);
+    }
+
+    #[tokio::test]
+    async fn studio_upsert_reuses_existing_row_when_casing_differs() {
+        let Some(db) = crate::db::test_db().await else {
+            return;
+        };
+        let item = scanned_movie("series-tv-asahi", "假面骑士Ex-Aid");
+        upsert_media_item(&db, &item).await.unwrap();
+        Studios::insert(studios::ActiveModel {
+            id: Set("studio-tv-asahi".to_string()),
+            name: Set("TV Asahi".to_string()),
+            created_at: Set(1),
+        })
+        .exec_without_returning(&db)
+        .await
+        .unwrap();
+
+        upsert_media_metadata(
+            &db,
+            &item.id,
+            &ParsedMetadata {
+                studios: vec!["tv asahi".to_string()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let relations = media_studios::Entity::find()
+            .filter(media_studios::Column::ItemId.eq(&item.id))
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(relations.len(), 1);
+        assert_eq!(relations[0].studio_id, "studio-tv-asahi");
+        assert_eq!(
+            Studios::find()
+                .filter(studios::Column::Name.eq("TV Asahi"))
+                .count(&db)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            Studios::find()
+                .filter(studios::Column::Name.eq("tv asahi"))
+                .count(&db)
+                .await
+                .unwrap(),
+            0
+        );
+
+        let reused = crate::library::storage::upsert_named_value_case_insensitive(
+            &db, "studios", "tv asahi",
+        )
+        .await
+        .unwrap();
+        assert_eq!(reused, "studio-tv-asahi");
     }
 
     #[tokio::test]

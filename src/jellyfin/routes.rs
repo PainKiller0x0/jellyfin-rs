@@ -257,6 +257,10 @@ pub fn api_routes() -> Router<Arc<AppState>> {
             get(system::douban_client_configuration),
         )
         .route(
+            "/Bangumi/ClientConfiguration",
+            get(system::bangumi_client_configuration),
+        )
+        .route(
             "/System/Configuration/TmdbApiKey",
             post(system::update_tmdb_api_key),
         )
@@ -283,6 +287,14 @@ pub fn api_routes() -> Router<Arc<AppState>> {
         .route(
             "/System/Configuration/DoubanEnabled",
             post(system::update_douban_provider_enabled),
+        )
+        .route(
+            "/System/Configuration/Bangumi",
+            post(system::update_bangumi_configuration),
+        )
+        .route(
+            "/System/Configuration/BangumiEnabled",
+            post(system::update_bangumi_provider_enabled),
         )
         .route("/Devices/Info", get(system::device_info))
         .route("/Auth/Providers", get(auth::auth_providers))

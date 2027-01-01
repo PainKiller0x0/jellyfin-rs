@@ -32,6 +32,16 @@ export type DoubanClientConfiguration = {
   HasCookie: boolean;
 };
 
+export type BangumiClientConfiguration = {
+  ProviderEnabled: boolean;
+  Configured?: boolean;
+  Enabled: boolean;
+  BaseUrl: string;
+  HasProxySecret: boolean;
+  HasAccessToken: boolean;
+  UserAgent: string;
+};
+
 export type ApiKey = {
   Id: string;
   AccessToken: string;

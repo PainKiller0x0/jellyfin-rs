@@ -17,7 +17,6 @@ use crate::{
     app::state::AppState,
     db::row_ext::QueryResultExt,
     entities::{
-        genres::{self, Entity as Genres},
         image_assets::{self, Entity as ImageAssets},
         media_genres::{self, Entity as MediaGenres},
         media_items::{self, Entity as MediaItems},
@@ -27,7 +26,6 @@ use crate::{
         media_tags::{self, Entity as MediaTags},
         people::{self, Entity as People},
         provider_ids::{self, Entity as ProviderIds},
-        studios::{self, Entity as Studios},
         tags::{self, Entity as Tags},
         user_data::{self, Entity as UserData},
     },
@@ -685,75 +683,12 @@ async fn upsert_named_value(
     kind: NamedRelationKind,
     name: &str,
 ) -> anyhow::Result<String> {
-    let now = now_unix();
-    match kind {
-        NamedRelationKind::Genre => {
-            let id = stable_text_id(&format!("genres:{}", name.to_ascii_lowercase()));
-            Genres::insert(genres::ActiveModel {
-                id: Set(id.clone()),
-                name: Set(name.to_string()),
-                created_at: Set(now),
-            })
-            .on_conflict(
-                OnConflict::column(genres::Column::Name)
-                    .do_nothing()
-                    .to_owned(),
-            )
-            .exec_without_returning(db)
-            .await
-            .with_context(|| format!("failed to upsert genre: {name}"))?;
-            Ok(Genres::find()
-                .filter(genres::Column::Name.eq(name))
-                .one(db)
-                .await?
-                .map(|genre| genre.id)
-                .unwrap_or(id))
-        }
-        NamedRelationKind::Tag => {
-            let id = stable_text_id(&format!("tags:{}", name.to_ascii_lowercase()));
-            Tags::insert(tags::ActiveModel {
-                id: Set(id.clone()),
-                name: Set(name.to_string()),
-                created_at: Set(now),
-            })
-            .on_conflict(
-                OnConflict::column(tags::Column::Name)
-                    .do_nothing()
-                    .to_owned(),
-            )
-            .exec_without_returning(db)
-            .await
-            .with_context(|| format!("failed to upsert tag: {name}"))?;
-            Ok(Tags::find()
-                .filter(tags::Column::Name.eq(name))
-                .one(db)
-                .await?
-                .map(|tag| tag.id)
-                .unwrap_or(id))
-        }
-        NamedRelationKind::Studio => {
-            let id = stable_text_id(&format!("studios:{}", name.to_ascii_lowercase()));
-            Studios::insert(studios::ActiveModel {
-                id: Set(id.clone()),
-                name: Set(name.to_string()),
-                created_at: Set(now),
-            })
-            .on_conflict(
-                OnConflict::column(studios::Column::Name)
-                    .do_nothing()
-                    .to_owned(),
-            )
-            .exec_without_returning(db)
-            .await
-            .with_context(|| format!("failed to upsert studio: {name}"))?;
-            Ok(Studios::find()
-                .filter(studios::Column::Name.eq(name))
-                .one(db)
-                .await?
-                .map(|studio| studio.id)
-                .unwrap_or(id))
-        }
-    }
+    let table = match kind {
+        NamedRelationKind::Genre => "genres",
+        NamedRelationKind::Tag => "tags",
+        NamedRelationKind::Studio => "studios",
+    };
+    crate::library::storage::upsert_named_value_case_insensitive(db, table, name).await
 }
 
 async fn link_named_relation(
@@ -1072,7 +1007,9 @@ mod tests {
         normalize_item_update_body, update_item_content_type_inner, update_item_inner,
     };
     use crate::entities::{media_items, media_items::Entity as MediaItems};
-    use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set};
+    use sea_orm::{
+        ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set,
+    };
     use serde_json::json;
 
     #[tokio::test]
@@ -1222,6 +1159,36 @@ mod tests {
         let value = crate::jellyfin::system::app_setting(&db, "server_config", "{}").await;
         let config: serde_json::Value = serde_json::from_str(&value).unwrap();
         assert!(config["ContentTypes"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn identify_studio_update_reuses_existing_row_when_casing_differs() {
+        let Some(db) = test_db().await else {
+            return;
+        };
+        insert_media_item(&db, "series-ex-aid", "", 0).await;
+        crate::entities::studios::Entity::insert(crate::entities::studios::ActiveModel {
+            id: Set("studio-tv-asahi".to_string()),
+            name: Set("TV Asahi".to_string()),
+            created_at: Set(1),
+        })
+        .exec_without_returning(&db)
+        .await
+        .unwrap();
+
+        assert!(
+            update_item_inner(&db, "series-ex-aid", json!({ "Studios": ["tv asahi"] }),)
+                .await
+                .unwrap()
+        );
+
+        let relations = crate::entities::media_studios::Entity::find()
+            .filter(crate::entities::media_studios::Column::ItemId.eq("series-ex-aid"))
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(relations.len(), 1);
+        assert_eq!(relations[0].studio_id, "studio-tv-asahi");
     }
 
     #[tokio::test]

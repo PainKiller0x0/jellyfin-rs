@@ -1203,6 +1203,132 @@ pub struct DoubanCookieRequest {
     douban_cookie: String,
 }
 
+pub async fn bangumi_client_configuration(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let config = crate::bangumi::load_config(&state.db).await;
+    Json(bangumi_client_configuration_value(&config))
+}
+
+fn bangumi_client_configuration_value(config: &crate::bangumi::BangumiConfig) -> JsonValue {
+    json!({
+        "ProviderEnabled": config.enabled,
+        "Configured": config.enabled,
+        "Enabled": config.enabled,
+        "BaseUrl": config.base_url,
+        "HasProxySecret": config.proxy_secret.as_deref().is_some_and(|value| !value.is_empty()),
+        "HasAccessToken": config.access_token.as_deref().is_some_and(|value| !value.is_empty()),
+        "UserAgent": config.user_agent,
+    })
+}
+
+#[derive(Deserialize)]
+pub struct BangumiConfigurationRequest {
+    #[serde(
+        default,
+        rename = "BaseUrl",
+        alias = "baseUrl",
+        alias = "bangumiBaseUrl"
+    )]
+    base_url: Option<String>,
+    #[serde(
+        default,
+        rename = "ProxySecret",
+        alias = "proxySecret",
+        alias = "bangumiProxySecret"
+    )]
+    proxy_secret: Option<String>,
+    #[serde(
+        default,
+        rename = "AccessToken",
+        alias = "accessToken",
+        alias = "bangumiAccessToken"
+    )]
+    access_token: Option<String>,
+}
+
+pub async fn update_bangumi_configuration(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<BangumiConfigurationRequest>,
+) -> Response {
+    if let Some(base_url) = request.base_url.as_deref() {
+        match crate::bangumi::normalize_base_url(base_url) {
+            Ok(normalized) => {
+                if let Err(error) = crate::db::settings::set(
+                    &state.db,
+                    crate::bangumi::BANGUMI_BASE_URL_KEY,
+                    &normalized,
+                )
+                .await
+                {
+                    return internal_error(error);
+                }
+            }
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "Error": "Invalid Bangumi base URL" })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    if let Some(secret) = request.proxy_secret.as_deref() {
+        if secret.len() > 512 || secret.chars().any(|ch| ch.is_control()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "Error": "Invalid Bangumi proxy secret" })),
+            )
+                .into_response();
+        }
+        if let Err(error) = crate::db::settings::set(
+            &state.db,
+            crate::bangumi::BANGUMI_PROXY_SECRET_KEY,
+            secret.trim(),
+        )
+        .await
+        {
+            return internal_error(error);
+        }
+    }
+    if let Some(token) = request.access_token.as_deref() {
+        if token.len() > 512 || token.chars().any(|ch| ch.is_control()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "Error": "Invalid Bangumi access token" })),
+            )
+                .into_response();
+        }
+        if let Err(error) = crate::db::settings::set(
+            &state.db,
+            crate::bangumi::BANGUMI_ACCESS_TOKEN_KEY,
+            token.trim(),
+        )
+        .await
+        {
+            return internal_error(error);
+        }
+    }
+    Json(bangumi_client_configuration_value(
+        &crate::bangumi::load_config(&state.db).await,
+    ))
+    .into_response()
+}
+
+pub async fn update_bangumi_provider_enabled(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<MetadataProviderEnabledRequest>,
+) -> Response {
+    match crate::db::settings::set(
+        &state.db,
+        crate::bangumi::BANGUMI_ENABLED_KEY,
+        if request.enabled { "true" } else { "false" },
+    )
+    .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => internal_error(error),
+    }
+}
+
 pub async fn update_douban_cookie(
     State(state): State<Arc<AppState>>,
     Json(request): Json<DoubanCookieRequest>,
@@ -1952,9 +2078,17 @@ async fn queue_tmdb_episode_metadata_task(
                 tmdb_base_url.as_deref(),
             )
             .await?;
-            Ok(format!(
-                "Episode TMDb metadata refresh completed; refreshed {count} episode(s)"
-            ))
+            match crate::library::bangumi_metadata::fill_missing_bangumi(&db, &client).await {
+                Ok(filled) => Ok(format!(
+                    "Episode TMDb metadata refresh completed; refreshed {count} episode(s); Bangumi filled {filled} overview(s)"
+                )),
+                Err(error) => {
+                    tracing::warn!("Bangumi fallback after daily TMDb refresh failed: {error:#}");
+                    Ok(format!(
+                        "Episode TMDb metadata refresh completed; refreshed {count} episode(s)"
+                    ))
+                }
+            }
         };
         let result = match max_runtime {
             Some(limit) => match tokio::time::timeout(limit, run).await {
@@ -6861,6 +6995,23 @@ mod tests {
     }
 
     #[test]
+    fn bangumi_client_configuration_reports_proxy_and_token_flags() {
+        let config = crate::bangumi::BangumiConfig {
+            enabled: true,
+            base_url: "https://bgm-api.painkiller.top".to_string(),
+            proxy_secret: Some("secret".to_string()),
+            access_token: None,
+            user_agent: crate::bangumi::DEFAULT_USER_AGENT.to_string(),
+            rate_limit: std::time::Duration::ZERO,
+        };
+        let value = super::bangumi_client_configuration_value(&config);
+        assert_eq!(value["ProviderEnabled"], true);
+        assert_eq!(value["BaseUrl"], "https://bgm-api.painkiller.top");
+        assert_eq!(value["HasProxySecret"], true);
+        assert_eq!(value["HasAccessToken"], false);
+        assert_eq!(value["UserAgent"], "PainKiller0x0/jellyfin-rs");
+    }
+
     fn douban_client_configuration_respects_provider_switch() {
         let enabled = super::douban_client_configuration_value(true, true);
         assert_eq!(enabled["ProviderEnabled"], true);

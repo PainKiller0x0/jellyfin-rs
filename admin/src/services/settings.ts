@@ -1,6 +1,7 @@
 import { request } from '@/services/http';
 import type {
   ApiKeyQueryResult,
+  BangumiClientConfiguration,
   DoubanClientConfiguration,
   TmdbClientConfiguration,
   TmdbLlmConfiguration
@@ -81,6 +82,33 @@ export function updateDoubanCookie(token: string, cookie: string) {
 
 export function updateDoubanProviderEnabled(token: string, enabled: boolean) {
   return request<void>('/System/Configuration/DoubanEnabled', {
+    method: 'POST',
+    token,
+    body: { Enabled: enabled }
+  });
+}
+
+export function bangumiClientConfiguration(token: string) {
+  return request<BangumiClientConfiguration>('/Bangumi/ClientConfiguration', { token });
+}
+
+export function updateBangumiConfiguration(
+  token: string,
+  payload: { baseUrl: string; proxySecret?: string | null; accessToken?: string | null }
+) {
+  return request<BangumiClientConfiguration>('/System/Configuration/Bangumi', {
+    method: 'POST',
+    token,
+    body: {
+      BaseUrl: payload.baseUrl,
+      ProxySecret: payload.proxySecret ?? null,
+      AccessToken: payload.accessToken ?? null
+    }
+  });
+}
+
+export function updateBangumiProviderEnabled(token: string, enabled: boolean) {
+  return request<void>('/System/Configuration/BangumiEnabled', {
     method: 'POST',
     token,
     body: { Enabled: enabled }

@@ -4910,7 +4910,7 @@ pub(crate) fn overview_needs_chinese_backfill(overview: Option<&str>, language: 
     }
 }
 
-async fn localize_tmdb_overview(
+pub(crate) async fn localize_tmdb_overview(
     db: &DatabaseConnection,
     client: &reqwest::Client,
     overview: &str,

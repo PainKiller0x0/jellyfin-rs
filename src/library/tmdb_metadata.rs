@@ -629,15 +629,16 @@ async fn download_season_images(
         let results = futures_util::future::join_all(futures).await;
         let collected = results.into_iter().flatten().collect::<Vec<_>>();
         let language = default_metadata_language.clone();
-        let cache = prefetch_overview_translations(
-            db,
-            client,
-            &language,
-            collected
-                .iter()
-                .filter_map(|(_, _, _, season, _)| season.overview.clone()),
-        )
-        .await;
+        let mut pending_overviews = Vec::new();
+        for (season_id, _, _, season, policy) in &collected {
+            let Some(overview) = season.overview.as_deref() else {
+                continue;
+            };
+            if item_needs_overview_translation(db, season_id, overview, *policy).await {
+                pending_overviews.push(overview.to_string());
+            }
+        }
+        let cache = prefetch_overview_translations(db, client, &language, pending_overviews).await;
         with_pretranslated_overviews(cache, async {
             for (season_id, season_number, has_primary, season, policy) in collected {
                 if apply_season_tmdb_response(
@@ -1994,6 +1995,15 @@ pub async fn batch_fetch_episode_tmdb(
         return Ok(0);
     };
 
+    batch_fetch_episode_tmdb_unlocked(db, api_key, client, tmdb_base_url).await
+}
+
+async fn batch_fetch_episode_tmdb_unlocked(
+    db: &sea_orm::DatabaseConnection,
+    api_key: &str,
+    client: &reqwest::Client,
+    tmdb_base_url: Option<&str>,
+) -> anyhow::Result<usize> {
     tracing::info!("Starting episode TMDb batch fetch...");
 
     if let Err(error) = repair_stream_derived_metadata_languages(db).await {
@@ -2212,18 +2222,40 @@ pub async fn batch_fetch_episode_tmdb(
 
         let results: Vec<_> = futures_util::future::join_all(futures).await;
         let collected = results.into_iter().flatten().collect::<Vec<_>>();
-        let mut pending_overviews = Vec::new();
+        let mut overview_needed = HashMap::<String, bool>::new();
         for (episodes_by_number, task, _) in &collected {
             for targets in task.targets_by_episode.values() {
                 for target in targets {
-                    if let Some(ep) = tmdb_episode_response_for_target(episodes_by_number, target)
-                        && let Some(overview) = ep.overview.clone()
-                    {
-                        pending_overviews.push(overview);
-                    }
+                    let Some(ep) = tmdb_episode_response_for_target(episodes_by_number, target)
+                    else {
+                        continue;
+                    };
+                    let Some(overview) = ep
+                        .overview
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    else {
+                        continue;
+                    };
+                    let needed = item_needs_overview_translation(
+                        db,
+                        &target.episode_id,
+                        overview,
+                        target.refresh_policy,
+                    )
+                    .await;
+                    overview_needed
+                        .entry(overview.to_string())
+                        .and_modify(|flag| *flag |= needed)
+                        .or_insert(needed);
                 }
             }
         }
+        let pending_overviews = overview_needed
+            .into_iter()
+            .filter_map(|(overview, needed)| needed.then_some(overview))
+            .collect::<Vec<_>>();
         let cache = prefetch_overview_translations(
             db,
             client,
@@ -2489,7 +2521,7 @@ async fn refresh_non_chinese_item_overviews(
         ))
         .await?;
 
-    let mut refreshed = 0usize;
+    let mut jobs = Vec::new();
     for row in rows {
         let Ok(item_id) = row.get_str("id") else {
             continue;
@@ -2510,27 +2542,140 @@ async fn refresh_non_chinese_item_overviews(
         if !policy.refresh_metadata {
             continue;
         }
-        if let Err(error) = fetch_and_apply_tmdb_metadata(
+        jobs.push((item_id, item_type, path, policy));
+    }
+
+    let language =
+        crate::db::settings::get_non_empty_or_default(db, "PreferredMetadataLanguage", "zh-CN")
+            .await;
+    let mut pending_overviews = Vec::new();
+    for (item_id, item_type, path, policy) in &jobs {
+        let Some(overview) = tmdb_overview_source_for_item(
             db,
-            &item_id,
-            &item_type,
-            Path::new(&path),
-            api_key,
             client,
+            api_key,
             tmdb_base_url,
-            policy,
+            item_id,
+            item_type,
+            Path::new(path),
         )
         .await
-        {
-            tracing::warn!(
-                "failed to backfill Chinese overview for {item_type} {item_id}: {}",
-                redact_tmdb_error(&error)
-            );
+        else {
             continue;
+        };
+        if item_needs_overview_translation(db, item_id, &overview, *policy).await {
+            pending_overviews.push(overview);
         }
-        refreshed += 1;
     }
+    let cache = prefetch_overview_translations(db, client, &language, pending_overviews).await;
+
+    let mut refreshed = 0usize;
+    with_pretranslated_overviews(cache, async {
+        for (item_id, item_type, path, policy) in jobs {
+            if let Err(error) = fetch_and_apply_tmdb_metadata(
+                db,
+                &item_id,
+                &item_type,
+                Path::new(&path),
+                api_key,
+                client,
+                tmdb_base_url,
+                policy,
+            )
+            .await
+            {
+                tracing::warn!(
+                    "failed to backfill Chinese overview for {item_type} {item_id}: {}",
+                    redact_tmdb_error(&error)
+                );
+                continue;
+            }
+            refreshed += 1;
+        }
+    })
+    .await;
     Ok(refreshed)
+}
+
+async fn item_needs_overview_translation(
+    db: &DatabaseConnection,
+    item_id: &str,
+    source_overview: &str,
+    policy: MetadataRefreshPolicy,
+) -> bool {
+    let source = source_overview.trim();
+    if source.is_empty() || !policy.refresh_metadata {
+        return false;
+    }
+    let Ok(Some(item)) = MediaItems::find_by_id(item_id.to_string()).one(db).await else {
+        return false;
+    };
+    if metadata_field_locked(&item, "Overview") {
+        return false;
+    }
+    let language = overview_language_for_item(db, item_id).await;
+    if !language_prefers_chinese(&language) || overview_is_simplified_chinese(source) {
+        return false;
+    }
+    if should_keep_existing_chinese_overview(item.overview.as_deref(), &language, policy) {
+        return false;
+    }
+    let preserve_existing_metadata = policy.preserves_metadata();
+    !preserve_existing_metadata
+        || item
+            .overview
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        || overview_needs_chinese_backfill(item.overview.as_deref(), &language)
+}
+
+async fn tmdb_overview_source_for_item(
+    db: &DatabaseConnection,
+    client: &reqwest::Client,
+    api_key: &str,
+    tmdb_base_url: Option<&str>,
+    item_id: &str,
+    item_type: &str,
+    path: &Path,
+) -> Option<String> {
+    let tmdb_id = lookup_stored_tmdb_id(db, item_id)
+        .await
+        .ok()
+        .flatten()
+        .or_else(|| extract_tmdb_id(path))?;
+    let metadata_language = preferred_metadata_language_for_item(db, item_id).await;
+    let metadata_country_code = preferred_metadata_country_code_for_item(db, item_id).await;
+    let is_tv = matches!(item_type, "Series" | "Season" | "Episode");
+    let metadata = if is_tv {
+        providers::tmdb_tv_details(
+            client,
+            api_key,
+            &tmdb_id,
+            tmdb_base_url,
+            &metadata_language,
+            &metadata_country_code,
+        )
+        .await
+        .ok()?
+    } else {
+        providers::tmdb_movie_details(
+            client,
+            api_key,
+            &tmdb_id,
+            tmdb_base_url,
+            &metadata_language,
+            &metadata_country_code,
+        )
+        .await
+        .ok()?
+    };
+    metadata
+        .get("Overview")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| normalize_tmdb_overview(value, is_tv))
 }
 
 #[cfg(test)]
@@ -5753,9 +5898,10 @@ mod tests {
         TMDB_LLM_ENABLED_KEY, TMDB_LLM_MODEL_KEY, TMDB_LLM_PROXY_KEY, TmdbEpisodeGroup,
         TmdbEpisodeGroupCollection, TmdbEpisodeGroupEpisode, TmdbFindResponse, TmdbImageEntry,
         TmdbImagesResponse, TmdbLibraryProviderOptions, TmdbLlmConfig, TmdbPersonResponse,
-        apply_tmdb_person_response, batch_fetch_episode_tmdb, clean_provider_tags,
-        clean_title_with_year, episode_remote_trailers, episode_title_candidate, extract_tmdb_id,
-        fetch_and_apply_episode_tmdb_metadata, is_replaceable_episode_title, is_tmdb_image_asset,
+        apply_tmdb_person_response, batch_fetch_episode_tmdb, batch_fetch_episode_tmdb_unlocked,
+        clean_provider_tags, clean_title_with_year, episode_remote_trailers,
+        episode_title_candidate, extract_tmdb_id, fetch_and_apply_episode_tmdb_metadata,
+        is_replaceable_episode_title, is_tmdb_image_asset,
         item_ids_needing_chinese_overview_refresh, language_prefers_chinese,
         llm_translate_overview_to_zh, llm_translate_overviews_to_zh, load_tmdb_llm_config,
         local_episode_title_from_path, localize_tmdb_overview, merge_metadata_string_list,
@@ -5763,12 +5909,12 @@ mod tests {
         normalize_tmdb_overview, overview_contains_chinese, overview_needs_chinese_backfill,
         parse_lookup_title_year, parse_season_number, parse_translated_overview,
         parse_translated_overview_batch, prefetch_overview_translations, record_tmdb_episode_fetch,
-        redact_tmdb_api_key, repair_stream_derived_metadata_language,
-        repair_stream_derived_metadata_languages, resolve_tmdb_episode_group_mapping,
-        should_skip_name_based_tmdb_lookup, tmdb_candidate_score, tmdb_credit_people,
-        tmdb_episode_group_name_matches, tmdb_episode_group_type, tmdb_episode_response_for_target,
-        tmdb_find_result_id, tmdb_search_query_variants, tmdb_title_match_score,
-        upsert_tmdb_people,
+        redact_tmdb_api_key, refresh_non_chinese_item_overviews,
+        repair_stream_derived_metadata_language, repair_stream_derived_metadata_languages,
+        resolve_tmdb_episode_group_mapping, should_skip_name_based_tmdb_lookup,
+        tmdb_candidate_score, tmdb_credit_people, tmdb_episode_group_name_matches,
+        tmdb_episode_group_type, tmdb_episode_response_for_target, tmdb_find_result_id,
+        tmdb_search_query_variants, tmdb_title_match_score, upsert_tmdb_people,
     };
     use crate::{
         entities::{
@@ -6757,6 +6903,68 @@ mod tests {
         .unwrap();
     }
 
+    async fn insert_library_overview_item(
+        db: &sea_orm::DatabaseConnection,
+        id: &str,
+        item_type: &str,
+        library_id: &str,
+        overview: Option<&str>,
+    ) {
+        crate::entities::media_items::Entity::insert(crate::entities::media_items::ActiveModel {
+            id: sea_orm::Set(id.to_string()),
+            title: sea_orm::Set(id.to_string()),
+            path: sea_orm::Set(format!("/media/{id}")),
+            library_id: sea_orm::Set(library_id.to_string()),
+            parent_id: sea_orm::Set(library_id.to_string()),
+            item_type: sea_orm::Set(item_type.to_string()),
+            is_folder: sea_orm::Set(0),
+            is_public: sea_orm::Set(1),
+            overview: sea_orm::Set(overview.map(ToString::to_string)),
+            lock_data: sea_orm::Set(0),
+            modified_at: sea_orm::Set(1),
+            created_at: sea_orm::Set(1),
+            updated_at: sea_orm::Set(1),
+            ..Default::default()
+        })
+        .exec_without_returning(db)
+        .await
+        .unwrap();
+    }
+
+    async fn spawn_mock_tmdb_movie_server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0_u8; 8192];
+                let read = tokio::io::AsyncReadExt::read(&mut socket, &mut buf)
+                    .await
+                    .unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                let (id, title, overview) = if request.contains("/movie/12") {
+                    (12, "Movie Two", "The second hero protects the village.")
+                } else if request.contains("/movie/13") {
+                    (13, "Movie Three", "The third hero returns home.")
+                } else {
+                    (11, "Movie One", "The first hero leaves home.")
+                };
+                let body = format!(
+                    "{{\"id\":{id},\"title\":\"{title}\",\"overview\":\"{overview}\",\"release_date\":\"2010-01-01\"}}"
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
     async fn spawn_mock_llm_server(body: &'static str) -> String {
         spawn_counting_llm_server(
             std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -7133,6 +7341,249 @@ mod tests {
         assert_eq!(item.lock_data, 0);
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         let _ = fs::remove_dir_all(&fixture.root);
+    }
+
+    #[tokio::test]
+    async fn daily_refresh_skips_translator_for_chinese_episode_selected_for_missing_image() {
+        let Some(db) = crate::db::test_db().await else {
+            return;
+        };
+        crate::db::settings::set(&db, "PreferredMetadataLanguage", "zh-CN")
+            .await
+            .unwrap();
+        let fixture = episode_nfo_fixture(
+            "daily_skip_chinese_episode_missing_image",
+            "假面骑士Kabuto",
+            KABUTO_EPISODE_NFO,
+        );
+        persist_scanned_episode_fixture(
+            &db,
+            &fixture,
+            Some("jpn"),
+            Some("天道总司以假面骑士Kabuto的身份战斗。"),
+        )
+        .await;
+        MediaItems::update(media_items::ActiveModel {
+            id: Set(fixture.season_id.clone()),
+            overview: Set(Some("第一季讲述天道总司的战斗。".to_string())),
+            tmdb_metadata_version: Set(4),
+            production_year: Set(Some(2006)),
+            premiere_date: Set(Some("2006-01-29".to_string())),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        MediaItems::update(media_items::ActiveModel {
+            id: Set(fixture.episode_id.clone()),
+            tmdb_metadata_version: Set(4),
+            production_year: Set(Some(2006)),
+            premiere_date: Set(Some("2006-01-29".to_string())),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        crate::db::provider_ids::upsert(&db, &fixture.episode_id, "Tmdb", "62085")
+            .await
+            .unwrap();
+        crate::db::provider_ids::upsert(&db, &fixture.season_id, "Tmdb", "2190")
+            .await
+            .unwrap();
+
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let llm_base = spawn_counting_llm_server(
+            hits.clone(),
+            r#"{"choices":[{"message":{"content":"{\"overview\":\"不应翻译已有中文简介。\"}"}}]}"#,
+        )
+        .await;
+        configure_test_llm(&db, &llm_base, None).await;
+        let tmdb_base =
+            spawn_mock_tmdb_episode_server_with_overview("主人公は仮面ライダーカブトとして戦う。")
+                .await;
+        let refreshed = batch_fetch_episode_tmdb_unlocked(
+            &db,
+            "test-key",
+            &reqwest::Client::new(),
+            Some(&tmdb_base),
+        )
+        .await
+        .unwrap();
+        assert!(refreshed >= 1);
+
+        let episode = MediaItems::find_by_id(&fixture.episode_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            episode.overview.as_deref(),
+            Some("天道总司以假面骑士Kabuto的身份战斗。")
+        );
+        assert_eq!(episode.lock_data, 0);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let _ = fs::remove_dir_all(&fixture.root);
+    }
+
+    #[tokio::test]
+    async fn daily_refresh_skips_translator_for_chinese_season_selected_for_missing_image() {
+        let Some(db) = crate::db::test_db().await else {
+            return;
+        };
+        crate::db::settings::set(&db, "PreferredMetadataLanguage", "zh-CN")
+            .await
+            .unwrap();
+        let fixture = episode_nfo_fixture(
+            "daily_skip_chinese_season_missing_image",
+            "假面骑士Kabuto",
+            KABUTO_EPISODE_NFO,
+        );
+        persist_scanned_episode_fixture(
+            &db,
+            &fixture,
+            Some("jpn"),
+            Some("天道总司以假面骑士Kabuto的身份战斗。"),
+        )
+        .await;
+        MediaItems::update(media_items::ActiveModel {
+            id: Set(fixture.season_id.clone()),
+            overview: Set(Some("第一季讲述天道总司的战斗。".to_string())),
+            season_number: Set(Some(1)),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        MediaItems::update(media_items::ActiveModel {
+            id: Set(fixture.episode_id.clone()),
+            tmdb_metadata_version: Set(4),
+            production_year: Set(Some(2006)),
+            premiere_date: Set(Some("2006-01-29".to_string())),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        crate::db::provider_ids::upsert(&db, &fixture.episode_id, "Tmdb", "62085")
+            .await
+            .unwrap();
+
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let llm_base = spawn_counting_llm_server(
+            hits.clone(),
+            r#"{"choices":[{"message":{"content":"{\"overview\":\"不应翻译已有中文季简介。\"}"}}]}"#,
+        )
+        .await;
+        configure_test_llm(&db, &llm_base, None).await;
+        let tmdb_base =
+            spawn_mock_tmdb_episode_server_with_overview("第一シーズンは主人公の戦いを描く。")
+                .await;
+        batch_fetch_episode_tmdb_unlocked(
+            &db,
+            "test-key",
+            &reqwest::Client::new(),
+            Some(&tmdb_base),
+        )
+        .await
+        .unwrap();
+
+        let season = MediaItems::find_by_id(&fixture.season_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            season.overview.as_deref(),
+            Some("第一季讲述天道总司的战斗。")
+        );
+        assert_eq!(season.lock_data, 0);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let _ = fs::remove_dir_all(&fixture.root);
+    }
+
+    #[tokio::test]
+    async fn movie_overview_backfill_batches_translations_and_skips_chinese() {
+        let Some(db) = crate::db::test_db().await else {
+            return;
+        };
+        crate::db::settings::set(&db, "PreferredMetadataLanguage", "zh-CN")
+            .await
+            .unwrap();
+        insert_library_overview_item(
+            &db,
+            "movie-en-1",
+            "Movie",
+            "movies",
+            Some("The first hero leaves home."),
+        )
+        .await;
+        insert_library_overview_item(
+            &db,
+            "movie-en-2",
+            "Movie",
+            "movies",
+            Some("The second hero protects the village."),
+        )
+        .await;
+        insert_library_overview_item(
+            &db,
+            "movie-zh",
+            "Movie",
+            "movies",
+            Some("第三位英雄返回家园。"),
+        )
+        .await;
+        crate::db::provider_ids::upsert(&db, "movie-en-1", "Tmdb", "11")
+            .await
+            .unwrap();
+        crate::db::provider_ids::upsert(&db, "movie-en-2", "Tmdb", "12")
+            .await
+            .unwrap();
+        crate::db::provider_ids::upsert(&db, "movie-zh", "Tmdb", "13")
+            .await
+            .unwrap();
+
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let llm_base = spawn_counting_llm_server(
+            hits.clone(),
+            r#"{"choices":[{"message":{"content":"{\"items\":[{\"id\":\"0\",\"overview\":\"第一位英雄离开家乡。\"},{\"id\":\"1\",\"overview\":\"第二位英雄守护村庄。\"}]}"}}]}"#,
+        )
+        .await;
+        configure_test_llm(&db, &llm_base, None).await;
+        let tmdb_base = spawn_mock_tmdb_movie_server().await;
+        let mut library_options = HashMap::new();
+        library_options.insert("movies".to_string(), TmdbLibraryProviderOptions::default());
+        refresh_non_chinese_item_overviews(
+            &db,
+            "test-key",
+            &reqwest::Client::new(),
+            Some(&tmdb_base),
+            &library_options,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let first = MediaItems::find_by_id("movie-en-1")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let second = MediaItems::find_by_id("movie-en-2")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let chinese = MediaItems::find_by_id("movie-zh")
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.overview.as_deref(), Some("第一位英雄离开家乡。"));
+        assert_eq!(second.overview.as_deref(), Some("第二位英雄守护村庄。"));
+        assert_eq!(chinese.overview.as_deref(), Some("第三位英雄返回家园。"));
+        assert_eq!(first.lock_data, 0);
+        assert_eq!(chinese.lock_data, 0);
     }
 
     #[tokio::test]

@@ -267,7 +267,7 @@ fn merge_nfo_metadata_for_item(metadata: &mut ParsedMetadata, nfo: &str, item_ty
     metadata.original_language =
         first_tag(nfo, &["originallanguage"]).or(metadata.original_language.take());
     metadata.preferred_metadata_language =
-        first_tag(nfo, &["language"]).or(metadata.preferred_metadata_language.take());
+        item_level_nfo_language(nfo).or(metadata.preferred_metadata_language.take());
     metadata.preferred_metadata_country_code =
         first_tag(nfo, &["countrycode"]).or(metadata.preferred_metadata_country_code.take());
     metadata.series_status = (item_type == "Series")
@@ -986,6 +986,67 @@ fn actor_blocks(nfo: &str) -> Vec<ParsedPerson> {
         .collect()
 }
 
+/// Metadata language is the item-level NFO `<language>` tag. Audio and subtitle
+/// stream languages live under `fileinfo`/`streamdetails` and must not be used.
+pub(crate) fn item_level_nfo_language(nfo: &str) -> Option<String> {
+    first_tag(&nfo_without_stream_details(nfo), &["language"])
+}
+
+pub(crate) fn nfo_audio_subtitle_languages(nfo: &str) -> Vec<String> {
+    let mut languages = Vec::new();
+    for container in ["fileinfo", "streamdetails"] {
+        for block in blocks(nfo, container) {
+            collect_stream_languages(&block.contents, &mut languages);
+        }
+    }
+    collect_stream_languages(nfo, &mut languages);
+    languages.sort();
+    languages.dedup();
+    languages
+}
+
+pub(crate) fn language_looks_like_stream_code(language: &str) -> bool {
+    let trimmed = language.trim();
+    !trimmed.is_empty() && trimmed.len() <= 3 && trimmed.chars().all(|ch| ch.is_ascii_alphabetic())
+}
+
+pub(crate) fn language_looks_like_iso639_2_stream_code(language: &str) -> bool {
+    let trimmed = language.trim();
+    trimmed.len() == 3 && trimmed.chars().all(|ch| ch.is_ascii_alphabetic())
+}
+
+fn collect_stream_languages(contents: &str, languages: &mut Vec<String>) {
+    for stream_type in ["audio", "subtitle"] {
+        for stream in blocks(contents, stream_type) {
+            if let Some(language) = first_tag(&stream.contents, &["language"]) {
+                languages.push(language);
+            }
+        }
+    }
+}
+
+fn nfo_without_stream_details(nfo: &str) -> String {
+    let without_fileinfo = remove_named_blocks(nfo, "fileinfo");
+    remove_named_blocks(&without_fileinfo, "streamdetails")
+}
+
+fn remove_named_blocks(contents: &str, name: &str) -> String {
+    let found = blocks(contents, name);
+    if found.is_empty() {
+        return contents.to_string();
+    }
+    let mut result = String::with_capacity(contents.len());
+    let mut cursor = 0usize;
+    for block in found {
+        if block.open_start >= cursor {
+            result.push_str(&contents[cursor..block.open_start]);
+            cursor = block.close_end;
+        }
+    }
+    result.push_str(&contents[cursor..]);
+    result
+}
+
 fn first_tag(contents: &str, names: &[&str]) -> Option<String> {
     names
         .iter()
@@ -1342,6 +1403,78 @@ mod tests {
         assert_eq!(episode.airs_after_season_number, Some(1));
         assert_eq!(episode.airs_before_season_number, Some(2));
         assert_eq!(episode.series_name.as_deref(), Some("Example Show"));
+    }
+
+    #[test]
+    fn nfo_stream_languages_are_not_treated_as_metadata_language() {
+        let mut episode = ParsedMetadata::default();
+        merge_nfo_metadata_for_item(
+            &mut episode,
+            r#"
+            <episodedetails>
+                <title>Cartman Gets an Anal Probe</title>
+                <plot>The boys encounter aliens in South Park.</plot>
+                <fileinfo>
+                    <streamdetails>
+                        <video><codec>h264</codec></video>
+                        <audio>
+                            <codec>aac</codec>
+                            <language>eng</language>
+                        </audio>
+                        <subtitle>
+                            <language>chi</language>
+                        </subtitle>
+                    </streamdetails>
+                </fileinfo>
+            </episodedetails>
+            "#,
+            "Episode",
+        );
+
+        assert_eq!(episode.preferred_metadata_language, None);
+        assert_eq!(
+            episode.overview.as_deref(),
+            Some("The boys encounter aliens in South Park.")
+        );
+        assert_eq!(episode.has_subtitles, Some(true));
+        assert_eq!(
+            nfo_audio_subtitle_languages(
+                r#"<episodedetails><fileinfo><streamdetails>
+                    <audio><language>eng</language></audio>
+                    <subtitle><language>chi</language></subtitle>
+                </streamdetails></fileinfo></episodedetails>"#
+            ),
+            vec!["chi".to_string(), "eng".to_string()]
+        );
+    }
+
+    #[test]
+    fn item_level_nfo_language_is_kept_when_stream_languages_are_present() {
+        let mut episode = ParsedMetadata::default();
+        merge_nfo_metadata_for_item(
+            &mut episode,
+            r#"
+            <episodedetails>
+                <title>第1話</title>
+                <language>ja-JP</language>
+                <plot>緑谷出久はヒーローを目指す。</plot>
+                <fileinfo><streamdetails>
+                    <audio><language>jpn</language></audio>
+                    <subtitle><language>chi</language></subtitle>
+                </streamdetails></fileinfo>
+            </episodedetails>
+            "#,
+            "Episode",
+        );
+
+        assert_eq!(
+            episode.preferred_metadata_language.as_deref(),
+            Some("ja-JP")
+        );
+        assert!(language_looks_like_stream_code("jpn"));
+        assert!(language_looks_like_stream_code("eng"));
+        assert!(!language_looks_like_stream_code("ja-JP"));
+        assert!(!language_looks_like_stream_code("zh-CN"));
     }
 
     #[test]

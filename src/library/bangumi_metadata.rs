@@ -44,19 +44,60 @@ pub async fn fill_missing_bangumi(
         .await?;
 
     let mut filled = 0usize;
+    let mut pending = Vec::new();
     for row in rows {
         let Ok(item_id) = row.get_str("id") else {
             continue;
         };
-        match fill_bangumi_overview_for_item_with_config(db, client, &config, &item_id).await {
-            Ok(true) => filled += 1,
-            Ok(false) => {}
+        match plan_bangumi_overview_fill(db, client, &config, &item_id).await {
+            Ok(BangumiFillPlan::Done(true)) => filled += 1,
+            Ok(BangumiFillPlan::Done(false)) => {}
+            Ok(BangumiFillPlan::Translate {
+                item,
+                overview,
+                retrying_existing,
+            }) => pending.push((item, overview, retrying_existing)),
             Err(error) => {
                 tracing::warn!("Bangumi fallback failed for {item_id}: {error:#}");
             }
         }
     }
+
+    let language =
+        crate::db::settings::get_non_empty_or_default(db, "PreferredMetadataLanguage", "zh-CN")
+            .await;
+    let cache = crate::library::tmdb_metadata::prefetch_overview_translations(
+        db,
+        client,
+        &language,
+        pending
+            .iter()
+            .map(|(_, overview, _)| bangumi::strip_appended_japanese_original(overview)),
+    )
+    .await;
+    crate::library::tmdb_metadata::with_pretranslated_overviews(cache, async {
+        for (item, overview, retrying_existing) in pending {
+            match apply_bangumi_overview_fill(db, client, &item, &overview, retrying_existing).await
+            {
+                Ok(true) => filled += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!("Bangumi fallback failed for {}: {error:#}", item.id);
+                }
+            }
+        }
+    })
+    .await;
     Ok(filled)
+}
+
+enum BangumiFillPlan {
+    Done(bool),
+    Translate {
+        item: media_items::Model,
+        overview: String,
+        retrying_existing: bool,
+    },
 }
 
 pub async fn fill_bangumi_overview_for_item(
@@ -74,33 +115,49 @@ pub(crate) async fn fill_bangumi_overview_for_item_with_config(
     config: &BangumiConfig,
     item_id: &str,
 ) -> anyhow::Result<bool> {
+    match plan_bangumi_overview_fill(db, client, config, item_id).await? {
+        BangumiFillPlan::Done(filled) => Ok(filled),
+        BangumiFillPlan::Translate {
+            item,
+            overview,
+            retrying_existing,
+        } => apply_bangumi_overview_fill(db, client, &item, &overview, retrying_existing).await,
+    }
+}
+
+async fn plan_bangumi_overview_fill(
+    db: &DatabaseConnection,
+    client: &reqwest::Client,
+    config: &BangumiConfig,
+    item_id: &str,
+) -> anyhow::Result<BangumiFillPlan> {
     if !config.enabled {
-        return Ok(false);
+        return Ok(BangumiFillPlan::Done(false));
     }
     let Some(item) = MediaItems::find_by_id(item_id.to_string()).one(db).await? else {
-        return Ok(false);
+        return Ok(BangumiFillPlan::Done(false));
     };
     if item.lock_data != 0 {
-        return Ok(false);
+        return Ok(BangumiFillPlan::Done(false));
     }
     if crate::library::tmdb_metadata::metadata_field_locked(&item, "Overview") {
-        return Ok(false);
+        return Ok(BangumiFillPlan::Done(false));
     }
     if !item_eligible_for_bangumi(&item) {
-        return Ok(false);
+        return Ok(BangumiFillPlan::Done(false));
     }
     if !bangumi::overview_needs_bangumi_retry(item.overview.as_deref()) {
-        return Ok(false);
+        return Ok(BangumiFillPlan::Done(false));
     }
     if !matches!(
         item.item_type.as_str(),
         "Movie" | "Series" | "Season" | "Episode"
     ) {
-        return Ok(false);
+        return Ok(BangumiFillPlan::Done(false));
     }
     if item.item_type == "Season" && item.season_number == Some(0) {
         tracing::debug!("Bangumi fallback skipped specials season for {}", item.id);
-        return Ok(false);
+        return Ok(BangumiFillPlan::Done(false));
     }
 
     let retrying_existing = item
@@ -112,7 +169,7 @@ pub(crate) async fn fill_bangumi_overview_for_item_with_config(
         active.overview = Set(Some(stripped));
         active.updated_at = Set(crate::util::now_unix());
         active.update(db).await?;
-        return Ok(true);
+        return Ok(BangumiFillPlan::Done(true));
     }
 
     let overview = match item.item_type.as_str() {
@@ -120,33 +177,47 @@ pub(crate) async fn fill_bangumi_overview_for_item_with_config(
             Ok(value) => value,
             Err(error) => {
                 tracing::warn!("Bangumi episode fallback failed for {item_id}: {error:#}");
-                return Ok(false);
+                return Ok(BangumiFillPlan::Done(false));
             }
         },
         "Season" => match season_overview(db, client, config, &item).await {
             Ok(value) => value,
             Err(error) => {
                 tracing::warn!("Bangumi season fallback failed for {item_id}: {error:#}");
-                return Ok(false);
+                return Ok(BangumiFillPlan::Done(false));
             }
         },
         _ => match subject_overview(db, client, config, &item, None).await {
             Ok(value) => value,
             Err(error) => {
                 tracing::warn!("Bangumi fallback failed for {item_id}: {error:#}");
-                return Ok(false);
+                return Ok(BangumiFillPlan::Done(false));
             }
         },
     };
     let Some(overview) = overview.filter(|value| !value.trim().is_empty()) else {
-        return Ok(false);
+        return Ok(BangumiFillPlan::Done(false));
     };
+    Ok(BangumiFillPlan::Translate {
+        item,
+        overview,
+        retrying_existing,
+    })
+}
 
-    let Some(localized) = localize_overview(db, client, &overview).await else {
+async fn apply_bangumi_overview_fill(
+    db: &DatabaseConnection,
+    client: &reqwest::Client,
+    item: &media_items::Model,
+    overview: &str,
+    retrying_existing: bool,
+) -> anyhow::Result<bool> {
+    let Some(localized) = localize_overview(db, client, overview).await else {
         tracing::warn!(
-            "Bangumi overview for {item_id} was left empty because translation failed or the result was still Japanese"
+            "Bangumi overview for {} was left empty because translation failed or the result was still Japanese",
+            item.id
         );
-        if retrying_existing && item_has_bangumi_id(db, &item).await? {
+        if retrying_existing && item_has_bangumi_id(db, item).await? {
             let mut active: media_items::ActiveModel = item.clone().into();
             active.overview = Set(None);
             active.updated_at = Set(crate::util::now_unix());

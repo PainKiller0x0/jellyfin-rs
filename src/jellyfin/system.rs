@@ -59,6 +59,7 @@ const MAX_DOUBAN_COOKIE_LEN: usize = 16 * 1024;
 const MAX_TMDB_LLM_API_KEY_LEN: usize = 16 * 1024;
 const MAX_TMDB_LLM_BASE_URL_LEN: usize = 2048;
 const MAX_TMDB_LLM_MODEL_LEN: usize = 256;
+const MAX_TMDB_LLM_PROXY_LEN: usize = 2048;
 const MAX_SCHEDULED_TASK_TRIGGERS: usize = 32;
 const MAX_SCHEDULED_TASK_TRIGGERS_JSON_BYTES: usize = 32 * 1024;
 const MAX_NOTIFICATION_NAME_LEN: usize = 256;
@@ -906,6 +907,13 @@ pub struct TmdbLlmConfigurationRequest {
     base_url: String,
     #[serde(rename = "Model", alias = "model")]
     model: String,
+    #[serde(
+        rename = "Proxy",
+        alias = "proxy",
+        alias = "proxyUrl",
+        alias = "proxy_url"
+    )]
+    proxy: Option<String>,
 }
 
 fn invalid_tmdb_llm_text(value: &str, max_len: usize) -> bool {
@@ -924,6 +932,18 @@ pub async fn update_tmdb_llm_configuration(
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "Error": "Invalid LLM base URL or model" })),
+        )
+            .into_response();
+    }
+    let proxy = request.proxy.as_deref().map(str::trim);
+    if proxy.is_some_and(|value| invalid_tmdb_llm_text(value, MAX_TMDB_LLM_PROXY_LEN))
+        || proxy.is_some_and(|value| {
+            crate::library::tmdb_metadata::normalize_tmdb_llm_proxy_url(value).is_err()
+        })
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "Error": "Invalid LLM proxy URL" })),
         )
             .into_response();
     }
@@ -984,6 +1004,22 @@ pub async fn update_tmdb_llm_configuration(
                     settings,
                     crate::library::tmdb_metadata::TMDB_LLM_API_KEY_KEY,
                     api_key,
+                )
+                .await?;
+            }
+        }
+        if let Some(proxy) = proxy {
+            if proxy.is_empty() {
+                crate::db::settings::delete(
+                    settings,
+                    crate::library::tmdb_metadata::TMDB_LLM_PROXY_KEY,
+                )
+                .await?;
+            } else {
+                crate::db::settings::set(
+                    settings,
+                    crate::library::tmdb_metadata::TMDB_LLM_PROXY_KEY,
+                    proxy,
                 )
                 .await?;
             }

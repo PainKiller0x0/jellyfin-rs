@@ -45,7 +45,13 @@ export function tmdbLlmConfiguration(token: string) {
 
 export function updateTmdbLlmConfiguration(
   token: string,
-  payload: { enabled: boolean; apiKey?: string | null; baseUrl: string; model: string }
+  payload: {
+    enabled: boolean;
+    apiKey?: string | null;
+    baseUrl: string;
+    model: string;
+    proxy?: string | null;
+  }
 ) {
   return request<TmdbLlmConfiguration>('/System/Configuration/TmdbLlm', {
     method: 'POST',
@@ -54,7 +60,8 @@ export function updateTmdbLlmConfiguration(
       Enabled: payload.enabled,
       ApiKey: payload.apiKey ?? null,
       BaseUrl: payload.baseUrl,
-      Model: payload.model
+      Model: payload.model,
+      Proxy: payload.proxy ?? ''
     }
   });
 }

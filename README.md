@@ -125,6 +125,10 @@ docker compose up --build
 
 媒体入库的数据库连接池和队列容量会根据 CPU 核心数自动计算；扫描根目录和刷新任务并发可通过上表环境变量在合理范围内覆盖，以便按 VPS 配置调节。
 | `JELLYFIN_RS_TMDB_API_KEY` | 无 | 启动时读取的 TMDb API Key，也可在后台设置 |
+| `JELLYFIN_RS_LLM_API_KEY` | 无 | LLM API Key，也可在后台 LLM 配置中保存 |
+| `JELLYFIN_RS_LLM_BASE_URL` | 无 | LLM OpenAI 兼容接口根地址 |
+| `JELLYFIN_RS_LLM_MODEL` | `agnes-2.5-flash` | LLM 模型名；未配置时使用该默认值 |
+| `JELLYFIN_RS_LLM_PROXY` | 无 | 仅 LLM/翻译请求使用的可选代理，例如 `socks5h://127.0.0.1:18082` 或 HTTP 代理 URL。未设置时行为与原来相同，TMDb、Bangumi 和图片请求不会走这个代理 |
 | `JELLYFIN_RS_BANGUMI_BASE_URL` | `https://api.bgm.tv` | Bangumi API 根地址，可指向自建反代；会去掉末尾斜杠 |
 | `JELLYFIN_RS_BANGUMI_PROXY_SECRET` | 无 | 若设置，每次 Bangumi 请求都会带 `X-Proxy-Secret` |
 | `JELLYFIN_RS_BANGUMI_ACCESS_TOKEN` | 无 | 若设置，每次 Bangumi 请求都会带 `Authorization: Bearer` |

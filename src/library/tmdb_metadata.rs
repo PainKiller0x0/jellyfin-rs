@@ -5186,11 +5186,11 @@ pub(crate) fn language_prefers_chinese(language: &str) -> bool {
 }
 
 pub(crate) fn overview_contains_chinese(text: &str) -> bool {
-    crate::chinese::is_chinese(text)
+    crate::bangumi::overview_has_chinese_prose(text)
 }
 
 pub(crate) fn overview_is_simplified_chinese(text: &str) -> bool {
-    overview_contains_chinese(text) && !crate::bangumi::overview_contains_japanese_kana(text)
+    crate::bangumi::overview_is_good_chinese(text)
 }
 
 pub(crate) fn overview_needs_chinese_backfill(overview: Option<&str>, language: &str) -> bool {
@@ -5239,8 +5239,10 @@ fn overview_allowed_for_storage(
     if overview_is_simplified_chinese(localized) {
         return Some(localized.to_string());
     }
-    if crate::bangumi::overview_contains_japanese_kana(localized)
-        || crate::bangumi::overview_contains_japanese_kana(source)
+    if crate::bangumi::overview_is_primarily_japanese(localized)
+        || crate::bangumi::overview_is_primarily_japanese(source)
+        || crate::bangumi::overview_needs_bangumi_retry(Some(localized))
+        || crate::bangumi::overview_needs_bangumi_retry(Some(source))
     {
         tracing::warn!(
             "TMDb overview translation did not produce Chinese text; leaving Japanese overview unstored"
@@ -5274,20 +5276,26 @@ pub(crate) async fn localize_tmdb_overview(
     language: &str,
 ) -> String {
     let trimmed = overview.trim();
-    if trimmed.is_empty()
-        || !language_prefers_chinese(language)
-        || overview_contains_chinese(trimmed)
-    {
+    let stripped = crate::bangumi::strip_appended_japanese_original(trimmed);
+    if stripped.is_empty() || !language_prefers_chinese(language) {
         return trimmed.to_string();
     }
-    if let Ok(cached) = PRETRANSLATED_OVERVIEWS.try_with(|cache| cache.get(trimmed).cloned()) {
+    if overview_is_simplified_chinese(&stripped) {
+        return stripped;
+    }
+    if let Ok(cached) = PRETRANSLATED_OVERVIEWS.try_with(|cache| {
+        cache
+            .get(trimmed)
+            .cloned()
+            .or_else(|| cache.get(&stripped).cloned())
+    }) {
         return match cached {
             Some(Some(translated)) if overview_is_simplified_chinese(&translated) => translated,
-            Some(_) => trimmed.to_string(),
-            None => translate_overview_without_cache(db, client, trimmed).await,
+            Some(_) => stripped,
+            None => translate_overview_without_cache(db, client, &stripped).await,
         };
     }
-    translate_overview_without_cache(db, client, trimmed).await
+    translate_overview_without_cache(db, client, &stripped).await
 }
 
 async fn translate_overview_without_cache(
@@ -5906,10 +5914,10 @@ mod tests {
         llm_translate_overview_to_zh, llm_translate_overviews_to_zh, load_tmdb_llm_config,
         local_episode_title_from_path, localize_tmdb_overview, merge_metadata_string_list,
         merge_remote_trailers, metadata_field_locked_storage, normalize_tmdb_llm_proxy_url,
-        normalize_tmdb_overview, overview_contains_chinese, overview_needs_chinese_backfill,
-        parse_lookup_title_year, parse_season_number, parse_translated_overview,
-        parse_translated_overview_batch, prefetch_overview_translations, record_tmdb_episode_fetch,
-        redact_tmdb_api_key, refresh_non_chinese_item_overviews,
+        normalize_tmdb_overview, overview_contains_chinese, overview_is_simplified_chinese,
+        overview_needs_chinese_backfill, parse_lookup_title_year, parse_season_number,
+        parse_translated_overview, parse_translated_overview_batch, prefetch_overview_translations,
+        record_tmdb_episode_fetch, redact_tmdb_api_key, refresh_non_chinese_item_overviews,
         repair_stream_derived_metadata_language, repair_stream_derived_metadata_languages,
         resolve_tmdb_episode_group_mapping, should_skip_name_based_tmdb_lookup,
         tmdb_candidate_score, tmdb_credit_people, tmdb_episode_group_name_matches,
@@ -6718,14 +6726,34 @@ mod tests {
             "A young hero leaves home to save the village."
         ));
         assert!(!overview_contains_chinese("主人公は村を救うために旅立つ。"));
+        assert!(overview_contains_chinese(
+            "平凡的中学二年级少年影山茂夫，因其微弱的存在感与名字茂夫的谐音被周遭人称为龙套（モブ），但不起眼的他其实是强大的天生超能力者。"
+        ));
+        assert!(overview_is_simplified_chinese(
+            "平凡的中学二年级少年影山茂夫，因其微弱的存在感与名字茂夫的谐音被周遭人称为龙套（モブ），但不起眼的他其实是强大的天生超能力者。"
+        ));
         assert!(overview_needs_chinese_backfill(
             Some("A young hero leaves home to save the village."),
             "zh-CN"
         ));
         assert!(overview_needs_chinese_backfill(Some(""), "zh-CN"));
         assert!(overview_needs_chinese_backfill(None, "zh-CN"));
+        assert!(overview_needs_chinese_backfill(
+            Some("主人公は村を救うために旅立つ。"),
+            "zh-CN"
+        ));
+        assert!(overview_needs_chinese_backfill(
+            Some("少年离开家乡拯救村庄。\n[简介原文]\n主人公は村を救うために旅立つ。"),
+            "zh-CN"
+        ));
         assert!(!overview_needs_chinese_backfill(
             Some("这是一段中文简介。"),
+            "zh-CN"
+        ));
+        assert!(!overview_needs_chinese_backfill(
+            Some(
+                "平凡的中学二年级少年影山茂夫，因其微弱的存在感与名字茂夫的谐音被周遭人称为龙套（モブ），但不起眼的他其实是强大的天生超能力者。"
+            ),
             "zh-CN"
         ));
         assert!(!overview_needs_chinese_backfill(
@@ -7338,6 +7366,52 @@ mod tests {
             item.overview.as_deref(),
             Some("天道总司以假面骑士Kabuto的身份战斗。")
         );
+        assert_eq!(item.lock_data, 0);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let _ = fs::remove_dir_all(&fixture.root);
+    }
+
+    #[tokio::test]
+    async fn daily_replace_refresh_keeps_chinese_overview_with_inline_japanese_names() {
+        let Some(db) = crate::db::test_db().await else {
+            return;
+        };
+        crate::db::settings::set(&db, "PreferredMetadataLanguage", "zh-CN")
+            .await
+            .unwrap();
+        const OVERVIEW: &str = "平凡的中学二年级少年影山茂夫，因其微弱的存在感与名字茂夫的谐音被周遭人称为龙套（モブ），但不起眼的他其实是强大的天生超能力者。历经每一次的成长，龙套开始认为自己的超能力是危险的存在，为了不让超能力失控，龙套无意识的压抑著情感。虽然只想平凡的度过每一天，但各种麻烦却接二连三找上他，随着被压抑的情感在内心一点点膨胀，龙套体内积累的力量似乎也正蠢蠢欲动......";
+        let fixture = episode_nfo_fixture(
+            "daily_replace_keeps_inline_japanese_chinese_overview",
+            "灵能百分百",
+            KABUTO_EPISODE_NFO,
+        );
+        persist_scanned_episode_fixture(&db, &fixture, Some("jpn"), Some(OVERVIEW)).await;
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let llm_base = spawn_counting_llm_server(
+            hits.clone(),
+            r#"{"choices":[{"message":{"content":"{\"overview\":\"不应写入的新译文。\"}"}}]}"#,
+        )
+        .await;
+        configure_test_llm(&db, &llm_base, None).await;
+        let tmdb_base =
+            spawn_mock_tmdb_episode_server_with_overview("主人公は村を救うために旅立つ。").await;
+        fetch_and_apply_episode_tmdb_metadata(
+            &db,
+            &fixture.episode_id,
+            "test-key",
+            &reqwest::Client::new(),
+            Some(&tmdb_base),
+            MetadataRefreshPolicy::automatic(false),
+        )
+        .await
+        .unwrap();
+
+        let item = MediaItems::find_by_id(&fixture.episode_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.overview.as_deref(), Some(OVERVIEW));
         assert_eq!(item.lock_data, 0);
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         let _ = fs::remove_dir_all(&fixture.root);

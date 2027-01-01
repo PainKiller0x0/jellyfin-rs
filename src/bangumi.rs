@@ -604,77 +604,246 @@ pub fn title_looks_like_extra_or_special(title: &str) -> bool {
 }
 
 pub fn overview_contains_japanese_kana(text: &str) -> bool {
-    text.chars().any(|ch| {
-        let cp = ch as u32;
-        (0x3040..=0x30FF).contains(&cp) && cp != 0x30FB
-    })
+    text.chars().any(is_japanese_kana)
 }
 
 pub fn overview_is_good_chinese(text: &str) -> bool {
-    crate::chinese::is_chinese(text) && !overview_contains_japanese_kana(text)
+    let trimmed = text.trim();
+    overview_has_chinese_prose(trimmed) && strip_appended_japanese_original(trimmed) == trimmed
+}
+
+pub fn overview_has_chinese_prose(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.chars().any(is_han_char) && !overview_is_primarily_japanese(trimmed)
+}
+
+pub fn overview_is_primarily_japanese(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !overview_contains_japanese_kana(trimmed) {
+        return false;
+    }
+    let han = trimmed.chars().filter(|ch| is_han_char(*ch)).count();
+    let kana = trimmed.chars().filter(|ch| is_japanese_kana(*ch)).count();
+    if han == 0 {
+        return kana >= 2;
+    }
+    let grammar_hits = japanese_grammar_hit_count(trimmed);
+    if grammar_hits >= 2 {
+        return true;
+    }
+    if grammar_hits >= 1 && !has_chinese_narrative_markers(trimmed) {
+        return true;
+    }
+    kana >= 8 && kana * 2 >= han && !has_chinese_narrative_markers(trimmed)
 }
 
 pub fn overview_needs_bangumi_retry(overview: Option<&str>) -> bool {
     match overview.map(str::trim).filter(|value| !value.is_empty()) {
         None => true,
-        Some(text) => overview_contains_japanese_kana(text),
+        Some(text) => !overview_is_good_chinese(text) && overview_contains_japanese_kana(text),
     }
 }
 
 /// Keep a leading Chinese synopsis and drop a Japanese original that was
-/// appended after it. Pure Japanese text is returned unchanged so callers can
+/// appended after it. Inline Japanese names or words inside Chinese prose are
+/// left unchanged. Pure Japanese text is returned unchanged so callers can
 /// refuse to store it.
 pub fn strip_appended_japanese_original(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() || !overview_contains_japanese_kana(trimmed) {
         return trimmed.to_string();
     }
+    if let Some(stripped) = strip_japanese_original_appendix(trimmed) {
+        return stripped;
+    }
+    if let Some(stripped) = strip_trailing_japanese_paragraphs(trimmed) {
+        return stripped;
+    }
+    if let Some(stripped) = strip_trailing_japanese_sentences(trimmed) {
+        return stripped;
+    }
+    trimmed.to_string()
+}
 
-    let paragraphs = trimmed
+fn is_japanese_kana(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x3040..=0x30FF).contains(&cp) && cp != 0x30FB
+}
+
+fn is_han_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+    )
+}
+
+fn has_chinese_narrative_markers(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            ch,
+            '的' | '了'
+                | '是'
+                | '在'
+                | '和'
+                | '与'
+                | '也'
+                | '都'
+                | '就'
+                | '把'
+                | '被'
+                | '从'
+                | '对'
+                | '为'
+                | '这'
+                | '那'
+                | '他'
+                | '她'
+                | '们'
+                | '着'
+                | '过'
+                | '吗'
+                | '吧'
+        )
+    })
+}
+
+fn japanese_kana_runs(text: &str) -> Vec<String> {
+    let mut runs = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        if is_japanese_kana(ch) {
+            current.push(ch);
+            continue;
+        }
+        if !current.is_empty() {
+            runs.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        runs.push(current);
+    }
+    runs
+}
+
+fn japanese_grammar_hit_count(text: &str) -> usize {
+    japanese_kana_runs(text)
+        .iter()
+        .filter(|run| is_japanese_grammar_run(run))
+        .count()
+}
+
+fn is_japanese_grammar_run(run: &str) -> bool {
+    matches!(
+        run,
+        "は" | "が"
+            | "を"
+            | "に"
+            | "へ"
+            | "で"
+            | "と"
+            | "も"
+            | "の"
+            | "や"
+            | "か"
+            | "ね"
+            | "よ"
+            | "した"
+            | "して"
+            | "する"
+            | "ます"
+            | "です"
+            | "ない"
+            | "った"
+            | "って"
+            | "ている"
+            | "ました"
+            | "ません"
+            | "だった"
+            | "から"
+            | "まで"
+            | "より"
+            | "など"
+            | "という"
+            | "として"
+    )
+}
+
+const JAPANESE_ORIGINAL_MARKERS: &[&str] = &[
+    "[简介原文]",
+    "【简介原文】",
+    "[簡介原文]",
+    "【簡介原文】",
+    "简介原文：",
+    "简介原文:",
+    "簡介原文：",
+    "簡介原文:",
+];
+
+fn strip_japanese_original_appendix(text: &str) -> Option<String> {
+    for marker in JAPANESE_ORIGINAL_MARKERS {
+        let Some(index) = text.find(marker) else {
+            continue;
+        };
+        let prefix = text[..index].trim();
+        let suffix = text[index + marker.len()..].trim();
+        if prefix.is_empty() || suffix.is_empty() {
+            continue;
+        }
+        if overview_has_chinese_prose(prefix)
+            && (overview_is_primarily_japanese(suffix) || overview_contains_japanese_kana(suffix))
+        {
+            return Some(prefix.to_string());
+        }
+    }
+    None
+}
+
+fn strip_trailing_japanese_paragraphs(text: &str) -> Option<String> {
+    let paragraphs = text
         .split("\n\n")
         .map(str::trim)
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>();
-    if paragraphs.len() > 1 {
-        let mut kept = Vec::new();
-        for paragraph in paragraphs {
-            if overview_is_good_chinese(paragraph) {
-                kept.push(paragraph);
-                continue;
-            }
-            if kept.is_empty() {
-                break;
-            }
-            break;
+    if paragraphs.len() < 2 {
+        return None;
+    }
+    let mut kept = Vec::new();
+    for paragraph in &paragraphs {
+        if overview_has_chinese_prose(paragraph) {
+            kept.push(*paragraph);
+            continue;
         }
-        if !kept.is_empty() {
-            return kept.join("\n\n");
+        break;
+    }
+    if kept.is_empty() || kept.len() == paragraphs.len() {
+        return None;
+    }
+    if paragraphs[kept.len()..]
+        .iter()
+        .any(|paragraph| overview_is_primarily_japanese(paragraph))
+    {
+        return Some(kept.join("\n\n"));
+    }
+    None
+}
+
+fn strip_trailing_japanese_sentences(text: &str) -> Option<String> {
+    let mut candidate = None;
+    for (index, ch) in text.char_indices() {
+        if !matches!(ch, '。' | '！' | '？') {
+            continue;
+        }
+        let end = index + ch.len_utf8();
+        let prefix = text[..end].trim();
+        let suffix = text[end..].trim();
+        if suffix.is_empty() {
+            continue;
+        }
+        if overview_has_chinese_prose(prefix) && overview_is_primarily_japanese(suffix) {
+            candidate = Some(prefix.to_string());
         }
     }
-
-    if let Some(index) = trimmed.char_indices().find_map(|(index, ch)| {
-        let cp = ch as u32;
-        ((0x3040..=0x30FF).contains(&cp) && cp != 0x30FB).then_some(index)
-    }) {
-        let prefix = trimmed[..index].trim();
-        if let Some(end) = prefix.rfind(['。', '！', '？']) {
-            let punct_len = prefix[end..]
-                .chars()
-                .next()
-                .map(char::len_utf8)
-                .unwrap_or(0);
-            let sentence = prefix[..end + punct_len].trim();
-            if overview_is_good_chinese(sentence) {
-                return sentence.to_string();
-            }
-        }
-        let prefix = prefix.trim_end_matches(['/', '|', '-', '—', ':', '：']);
-        if prefix.chars().count() >= 12 && overview_is_good_chinese(prefix) {
-            return prefix.to_string();
-        }
-    }
-
-    trimmed.to_string()
+    candidate
 }
 
 fn normalize_title(value: &str) -> String {
@@ -829,6 +998,12 @@ mod tests {
             ),
             "少年离开家乡拯救村庄。"
         );
+        assert_eq!(
+            strip_appended_japanese_original(
+                "少年离开家乡拯救村庄。\n[简介原文]\n主人公は村を救うために旅立つ。"
+            ),
+            "少年离开家乡拯救村庄。"
+        );
         assert!(overview_needs_bangumi_retry(Some(
             "少年离开家乡拯救村庄。主人公は村を救うために旅立つ。"
         )));
@@ -837,6 +1012,51 @@ mod tests {
         )));
         assert!(overview_is_good_chinese("少年离开家乡拯救村庄。"));
         assert!(!overview_is_good_chinese("主人公は村を救うために旅立つ。"));
+        assert!(overview_is_primarily_japanese(
+            "主人公は村を救うために旅立つ。"
+        ));
+        assert!(overview_needs_bangumi_retry(Some(
+            "主人公は村を救うために旅立つ。"
+        )));
+    }
+
+    #[test]
+    fn chinese_overview_with_inline_japanese_names_is_preserved() {
+        const MOB_PSYCHO: &str = "平凡的中学二年级少年影山茂夫，因其微弱的存在感与名字茂夫的谐音被周遭人称为龙套（モブ），但不起眼的他其实是强大的天生超能力者。历经每一次的成长，龙套开始认为自己的超能力是危险的存在，为了不让超能力失控，龙套无意识的压抑著情感。虽然只想平凡的度过每一天，但各种麻烦却接二连三找上他，随着被压抑的情感在内心一点点膨胀，龙套体内积累的力量似乎也正蠢蠢欲动......";
+        const SLIME_S1: &str = "电视动画《关于我转生变成史莱姆这档事》 改编自以伏濑著作、みっつばー负责插画的同名轻小说为原作的川上泰树所创作的同名漫画，于2018年3月宣布了动画化的消息 。动画由8bit负责制作 ，于2018年10月1日至2019年3月25日每周一在TOKYO MX、BS11首播，全25话。";
+        const YOUR_FORMA: &str = "脑的缝线，通称「YOUR FORMA」。那项曾在1992年拯救人类于病毒性脑炎大流行中的医疗技术，如今已进化为日常生活不可或缺的脑侵入型信息终端。所见、所闻，甚至情感，在所有一切都被记录的世界中，而重大犯罪的调查工作，已成为能够潜入记忆集合（机忆）的特别搜查官“电索官”的职责。世界上最年轻的电索官——天才少女江户枝茅（エチカ・ヒエダ）。因过于出众的才能而孤立的她，被安排了一个新的搭档，一名拥有金发碧眼的人型机器人（阿米克斯），名叫哈罗德。最强搭档登场，所有的秘密，终将无所遁形！！！";
+        const TENNIS: &str = "S3（单打三）是入江以压倒性的实力胜出，在球场上开始了第二场比赛，跡部对阵忍足。忍足说道“差不多可以让月亮闪耀了吧”，跡部回了一句“太阳还没下山呢”。支撑冰帝的“月与太阳”即将碰撞。S2（单打二）的第二场比赛是柳马对千石。千石在失掉发球局后，反击已经开始。另一方面，在D2（双打二）中，面对种ヶ岛＆白石组合，丸井竟然使出了令人意想不到的“双刀流”――！";
+        const EVA: &str = "第三新东京市在多次经受使徒侵袭之后，到处是战斗遗留下来的废墟。在夕阳西沉的湖边，真嗣遇见了一位少年，他就是由 Seele 来的第五适格者，渚薰。经过沟通，真嗣对这位少年产生了好感，但渚薰的真实面目却是第十七使徒。他带领着二号机，来到 NERV 地下的亚当处。但在追来的真嗣面前，他却要求真嗣将他杀死。\r\n\r\n（在系列节目的开始就设定了这个人型的使徒 —— 渚薰。据说原本打算早几话就让他出场的，但根据作角色设计的贞本义行先生的意思，想让这位角色显得更为珍贵一些。结果，虽然只是在一话中出场的配角，却在 96 年角川 NEW TYPE 读者人气角色排行榜中排在男性角色的第三位，由此可见角色设计的成功之处。第 24 话中有关渚薰的画面设计，都是由副监督摩砂雪来作画，而真嗣的部分也由贞本义行来出马，在制作上也是下了较大力量的。关于这话的标题，是所有标题中含义最多的一个，シ者，既可以译成“使者”，也可译作“死者”，同时，将这两个字合起来就成“渚”，也就是渚薰的姓氏。副标题是开始与结束，敲击天国的大门，这句话意味着寻求死亡的渚薰。“开始与结束”可能是表示“生与死”。）";
+        const SAKAMOTO_HAUNTED: &str = "在游乐园的鬼屋中，坂本一行遭到了どんでん会（Donden-Kai）的杀手——博伊尔和带黑的袭击。与博伊尔的战斗中，坂本的杀手时代记忆逐渐复苏，为了守护深爱的家人，他进入全力模式，与博伊尔展开了一场真正的生死对决！与此同时，辛和露也在与博伊尔的搭档带黑的激战中陷入苦战。而另一边，杀手组织杀连直属的特务部队“ORDER”也开始行动，调查最近在杀手界接连发生的某起事件……";
+        const SAKAMOTO_HARD: &str = "从杀手时代的同期·南云口中得知，自己被悬赏10亿后，坂本意识到自己成了所有杀手争夺的目标。尽管杀手们接连不断地出现，坂本仍然全力守护着在游乐园度假的家人，不让杀戮破坏这难得的平静时光。与此同时，新在战斗中击败了一名使用剧毒的杀手，并察觉到杀手公司“どんでん会”（Donden-Kai）正在幕后操控这一切！然而，坂本一家的噩梦还远未结束。应葵和女儿花的请求，坂本一行进入鬼屋游玩——却没想到，那里早已被杀手公司的王牌杀手组合超·武斗派双人组「波伊尔 & 带黑」设下埋伏！在黑暗逼仄的鬼屋中，坂本将如何应对这场致命的伏击！？";
+        const VIGILANTE: &str = "在个性“滑走”的训练过程中，浩一遇见了“涡轮英雄”英杰纽姆。这位重视速度与团队合作的英雄看中了浩一的个性，并邀请他加入自己的事务所。与此同时，鸣羽田街头出现了一位“飙车族”敌人（敌ヴィラン），不断进行危险驾驶并挑衅他人，制造事故。在英杰纽姆与敌人之间展开一场“赌上性命的较量”之中，浩一将做出怎样的选择……？";
+        const SAKAMOTO_SHIMO: &str = "为了查明悬赏金的委托人，坂本一行潜入了どんでん会（Donden-Kai）。然而，他们发现这个组织已经被神秘人物“✕（斯拉）”彻底摧毁，陷入崩溃状态。与此同时，杀连直属的特务部队ORDER也开始行动，这一异常事态让坂本感到前所未有的危机感。就在这时，商店街举办了一场生存游戏（Survival Game）大赛，冠军奖金高达100万日元！坂本和辛为了奖金参赛，并与一个呆萌但实力非凡的狙击手眞霜平助组队。然而，这场比赛似乎并不只是普通的游戏……";
+
+        for original in [
+            MOB_PSYCHO,
+            SLIME_S1,
+            YOUR_FORMA,
+            TENNIS,
+            EVA,
+            SAKAMOTO_HAUNTED,
+            SAKAMOTO_HARD,
+            VIGILANTE,
+            SAKAMOTO_SHIMO,
+        ] {
+            assert_eq!(
+                strip_appended_japanese_original(original),
+                original,
+                "inline Japanese names must not truncate Chinese overviews"
+            );
+            assert_eq!(
+                strip_appended_japanese_original(&strip_appended_japanese_original(original)),
+                original
+            );
+            assert!(overview_is_good_chinese(original));
+            assert!(overview_has_chinese_prose(original));
+            assert!(!overview_is_primarily_japanese(original));
+            assert!(!overview_needs_bangumi_retry(Some(original)));
+        }
     }
 
     #[test]
